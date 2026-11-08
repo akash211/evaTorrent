@@ -10,3 +10,17 @@ data/
 .heartbeat
 .clean_shutdown
 .evatorrent/
+
+# Secrets â€” never commit (Forgejo safety block)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+credentials.toml
+secrets/
+*.tfvars
+*.tfstate
+*.tfstate.*
