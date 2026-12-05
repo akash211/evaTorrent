@@ -13,9 +13,23 @@ use crate::search::base::{SearchCategory, SearchProvider, SearchResult};
 use crate::search::cache::SearchCacheManager;
 use crate::search::health::compute_health_score;
 use crate::search::providers::{
-    EztvSearchProvider, LimeTorrentsSearchProvider, NyaaSearchProvider, PirateBaySearchProvider,
-    X1337SearchProvider, YtsSearchProvider,
+    BitSearchProvider, KnabenSearchProvider, PirateBaySearchProvider, TorrentsCsvSearchProvider,
+    YtsSearchProvider,
 };
+use crate::search::query::{squash, ParsedQuery};
+
+/// Adult releases leak in through general-category indexes; hide them.
+pub fn is_adult(title: &str, category: &str) -> bool {
+    static R: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let re = R.get_or_init(|| {
+        Regex::new(r"(?i)\b(xxx|porn\w*|onlyfans|brazzers|bangbros|naughty ?america|realitykings|blacked|tushy|vixen\.com|pornhub|cock|pussy|anal sex|milf|hentai|jav)\b").unwrap()
+    });
+    let c = category.to_lowercase();
+    c.contains("xxx") || c.contains("porn") || c.contains("adult") || re.is_match(title)
+}
+
+/// A result at or above this relevance is treated as a real match.
+const RELEVANT: f64 = 0.75;
 
 const HINDI_PATTERNS: &[&str] = &[
     "hindi",
@@ -146,11 +160,10 @@ impl SearchService {
     pub fn new(cache_manager: Option<SearchCacheManager>) -> Self {
         let providers: Vec<Arc<dyn SearchProvider>> = vec![
             Arc::new(PirateBaySearchProvider),
-            Arc::new(LimeTorrentsSearchProvider),
             Arc::new(YtsSearchProvider),
-            Arc::new(EztvSearchProvider),
-            Arc::new(NyaaSearchProvider),
-            Arc::new(X1337SearchProvider),
+            Arc::new(KnabenSearchProvider),
+            Arc::new(TorrentsCsvSearchProvider),
+            Arc::new(BitSearchProvider),
         ];
         Self {
             providers,
@@ -164,23 +177,80 @@ impl SearchService {
         cat: SearchCategory,
         timeout_secs: f64,
     ) -> Vec<SearchResult> {
-        let futs = self.providers.iter().map(|p| {
-            let prov = Arc::clone(p);
-            let q = term.to_string();
-            async move { prov.search(&q, cat, timeout_secs).await }
-        });
+        self.query_many(&[term.to_string()], cat, timeout_secs)
+            .await
+    }
+
+    /// Query every provider with every term in parallel. A slow or blocked
+    /// provider is cut off at `timeout_secs` instead of stalling the search.
+    async fn query_many(
+        &self,
+        terms: &[String],
+        cat: SearchCategory,
+        timeout_secs: f64,
+    ) -> Vec<SearchResult> {
+        let deadline = std::time::Duration::from_secs_f64(timeout_secs.clamp(3.0, 25.0));
+        let mut futs = Vec::new();
+        for term in terms {
+            for p in &self.providers {
+                let prov = Arc::clone(p);
+                let q = term.clone();
+                futs.push(async move {
+                    let t0 = std::time::Instant::now();
+                    let res = tokio::time::timeout(
+                        deadline,
+                        prov.search(&q, cat, deadline.as_secs_f64()),
+                    )
+                    .await
+                    .unwrap_or_default();
+                    tracing::debug!(
+                        "[SEARCH] provider={} q={:?} results={} in {:.1}s",
+                        prov.name(),
+                        q,
+                        res.len(),
+                        t0.elapsed().as_secs_f64()
+                    );
+                    res
+                });
+            }
+        }
         let lists = join_all(futs).await;
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
+        let mut out: Vec<SearchResult> = Vec::new();
+        let mut index: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for list in lists {
             for item in list {
                 let h = item.info_hash.to_lowercase();
-                if seen.insert(h) {
-                    out.push(item);
+                match index.get(&h) {
+                    Some(&i) => {
+                        // Same torrent from several indexes: keep the freshest swarm numbers.
+                        let cur = &mut out[i];
+                        if item.seeders > cur.seeders {
+                            cur.seeders = item.seeders;
+                            cur.leechers = item.leechers;
+                        }
+                        if cur.size_bytes == 0 && item.size_bytes > 0 {
+                            cur.size_bytes = item.size_bytes;
+                            cur.size_formatted = item.size_formatted.clone();
+                        }
+                        if cur.added_date.is_empty() {
+                            cur.added_date = item.added_date.clone();
+                        }
+                    }
+                    None => {
+                        index.insert(h, out.len());
+                        out.push(item);
+                    }
                 }
             }
         }
         out
+    }
+
+    fn count_relevant(parsed: &ParsedQuery, results: &[SearchResult]) -> usize {
+        results
+            .iter()
+            .filter(|r| parsed.relevance(&r.title) >= RELEVANT)
+            .count()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -220,26 +290,77 @@ impl SearchService {
             }
         }
 
-        let mut all_results = self.query_providers(q, cat_enum, timeout_secs).await;
+        // Understand the query the way a search engine would: drop intent words
+        // ("movie", "download"), pull out the year / SxxEyy, then search both the
+        // specific and the plain-title form so indexes that omit years still match.
+        let mut parsed = ParsedQuery::parse(q);
+        let terms = parsed.index_queries();
+        let mut all_results = self.query_many(&terms, cat_enum, timeout_secs).await;
         let mut suggestion_used: Option<String> = None;
+
+        // Few real matches? Ask IMDb what the user probably meant ("the 4oses"
+        // -> "The Roses (2025)") and search for that too.
+        if Self::count_relevant(&parsed, &all_results) < 3 {
+            let lookup = match parsed.year {
+                Some(y) => format!("{} {}", parsed.title, y),
+                None => parsed.title.clone(),
+            };
+            if let Some((title, year)) = crate::metadata::service::imdb_best_title(
+                &lookup,
+                parsed.year,
+                timeout_secs.min(8.0),
+            )
+            .await
+            {
+                if squash(&title) != squash(&parsed.title)
+                    || parsed.year.is_none() && year.is_some()
+                {
+                    let mut alt_q = title.clone();
+                    if let Some(y) = parsed.year.or(year) {
+                        alt_q = format!("{} {}", alt_q, y);
+                    }
+                    if let Some(ep) = &parsed.episode {
+                        alt_q = format!("{} {}", title, ep);
+                    }
+                    let alt = ParsedQuery::parse(&alt_q);
+                    let extra = self
+                        .query_many(&alt.index_queries(), cat_enum, timeout_secs)
+                        .await;
+                    let alt_rel = Self::count_relevant(&alt, &extra);
+                    if alt_rel > Self::count_relevant(&parsed, &all_results) {
+                        if squash(&title) != squash(&parsed.title) {
+                            suggestion_used = Some(alt_q.clone());
+                            parsed = alt;
+                        }
+                        let mut seen: HashSet<String> =
+                            all_results.iter().map(|r| r.info_hash.clone()).collect();
+                        for r in extra {
+                            if seen.insert(r.info_hash.clone()) {
+                                all_results.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+        }
 
         if hindi {
             let mut seen_hashes: HashSet<String> = all_results
                 .iter()
                 .map(|r| r.info_hash.to_lowercase())
                 .collect();
-            for extra_q in [format!("{} hindi", q), format!("{} dual audio", q)] {
-                let extra = self.query_providers(&extra_q, cat_enum, timeout_secs).await;
-                for r in extra {
-                    if seen_hashes.insert(r.info_hash.to_lowercase()) {
-                        all_results.push(r);
-                    }
+            let base = parsed.index_query();
+            let extra_terms = vec![format!("{} hindi", base), format!("{} dual audio", base)];
+            let extra = self.query_many(&extra_terms, cat_enum, timeout_secs).await;
+            for r in extra {
+                if seen_hashes.insert(r.info_hash.to_lowercase()) {
+                    all_results.push(r);
                 }
             }
         }
 
         if all_results.is_empty() {
-            for alt in get_query_variations(q) {
+            for alt in get_query_variations(&parsed.index_query()) {
                 let alt_res = self.query_providers(&alt, cat_enum, timeout_secs).await;
                 if !alt_res.is_empty() {
                     all_results = alt_res;
@@ -270,10 +391,38 @@ impl SearchService {
             r.health_score = compute_health_score(r.seeders, r.leechers, r.age_days, r.size_bytes);
         }
 
+        // Rank: how well the title matches first (in coarse tiers so a dead exact
+        // match never beats a healthy one by a hair), then swarm health.
+        let rel: std::collections::HashMap<String, f64> = all_results
+            .iter()
+            .map(|r| (r.info_hash.clone(), parsed.relevance(&r.title)))
+            .collect();
+        let tier = |r: &SearchResult| -> i32 {
+            let v = rel.get(&r.info_hash).copied().unwrap_or(0.0);
+            if v >= 0.99 {
+                3
+            } else if v >= 0.85 {
+                2
+            } else if v >= 0.5 {
+                1
+            } else {
+                0
+            }
+        };
+        all_results.retain(|r| !is_adult(&r.title, &r.category));
+        let has_relevant = all_results.iter().any(|r| tier(r) >= 2);
+        if has_relevant {
+            // Drop clearly unrelated hits (the indexes do loose word matching).
+            all_results.retain(|r| tier(r) >= 1);
+        }
         all_results.sort_by(|a, b| {
-            b.health_score
-                .partial_cmp(&a.health_score)
-                .unwrap_or(std::cmp::Ordering::Equal)
+            tier(b)
+                .cmp(&tier(a))
+                .then_with(|| {
+                    b.health_score
+                        .partial_cmp(&a.health_score)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
                 .then_with(|| b.seeders.cmp(&a.seeders))
                 .then_with(|| b.leechers.cmp(&a.leechers))
         });
@@ -322,6 +471,7 @@ impl SearchService {
 
         json!({
             "query": q,
+            "interpreted_as": parsed.index_query(),
             "category": cat_enum.as_str(),
             "total_found": total_found,
             "returned": results_json.len(),

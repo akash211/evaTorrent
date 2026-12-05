@@ -334,7 +334,7 @@ impl SubtitleService {
         if q.is_empty() {
             return Err("Search query is required.".to_string());
         }
-        let client = reqwest::Client::builder()
+        let client = crate::net::client_builder(30.0)
             .timeout(Duration::from_secs_f64(self.timeout_secs.max(5.0)))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) evaTorrent/1.0")
             .build()
@@ -411,7 +411,7 @@ impl SubtitleService {
             return Err("Invalid subtitle download URL.".to_string());
         }
 
-        let client = reqwest::Client::builder()
+        let client = crate::net::client_builder(30.0)
             .timeout(Duration::from_secs_f64(self.timeout_secs.max(5.0)))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) evaTorrent/1.0")
             .build()

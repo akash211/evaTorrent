@@ -65,7 +65,7 @@ impl HttpTracker {
         let delim = if self.url.contains('?') { "&" } else { "?" };
         let full_url = format!("{}{}{}", self.url, delim, params.join("&"));
 
-        let client = reqwest::Client::builder()
+        let client = crate::net::client_builder(30.0)
             .timeout(Duration::from_secs_f64(timeout_secs))
             .user_agent("evaTorrent/1.0.0")
             .build()

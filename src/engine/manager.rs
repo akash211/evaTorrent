@@ -314,7 +314,7 @@ impl EngineManager {
         output_dir: Option<PathBuf>,
     ) -> anyhow::Result<Arc<TorrentSession>> {
         let clean_url = url.trim();
-        let client = reqwest::Client::builder()
+        let client = crate::net::client_builder(30.0)
             .timeout(Duration::from_secs(15))
             .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) evaTorrent/1.0")
             .danger_accept_invalid_certs(true)

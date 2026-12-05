@@ -417,7 +417,7 @@ pub async fn fetch_torrent_from_caches(info_hash_hex: &str, timeout_secs: f64) -
         cache_urls.len()
     );
 
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder(30.0)
         .timeout(Duration::from_secs_f64(timeout_secs.max(1.0)))
         .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
         .danger_accept_invalid_certs(true)

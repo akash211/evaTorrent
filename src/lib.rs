@@ -11,6 +11,7 @@ pub mod bencoding;
 pub mod db;
 pub mod engine;
 pub mod metadata;
+pub mod net;
 pub mod peer;
 pub mod search;
 pub mod storage;

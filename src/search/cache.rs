@@ -8,6 +8,9 @@ use serde_json::{json, Value};
 
 use crate::db::now_unix_secs;
 
+/// How long a cached search is served before the indexes are queried again.
+pub const SEARCH_CACHE_TTL_SECS: f64 = 6.0 * 3600.0;
+
 pub fn format_cache_age(seconds: f64) -> String {
     if seconds < 60.0 {
         return "just now".to_string();
@@ -75,7 +78,7 @@ impl SearchCacheManager {
             .chars()
             .take(40)
             .collect();
-        format!("search_{}_{}.json", slug, category.trim().to_lowercase())
+        format!("search_v2_{}_{}.json", slug, category.trim().to_lowercase())
     }
 
     pub fn get(&self, query: &str, category: &str) -> Option<Value> {
@@ -88,6 +91,10 @@ impl SearchCacheManager {
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0);
         let age = (now_unix_secs() - cached_ts).max(0.0);
+        // Swarm numbers go stale quickly; re-query after a few hours.
+        if age > SEARCH_CACHE_TTL_SECS {
+            return None;
+        }
         if let Some(obj) = data.as_object_mut() {
             obj.insert("cache_age_seconds".to_string(), json!(age.round() as u64));
             obj.insert("cache_age_human".to_string(), json!(format_cache_age(age)));

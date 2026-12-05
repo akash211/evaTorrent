@@ -62,7 +62,7 @@ impl DiscoverCacheManager {
             .collect();
         let suffix = year.map(|y| format!("_{}", y)).unwrap_or_default();
         format!(
-            "discover_{}_{}{}.json",
+            "discover_v2_{}_{}{}.json",
             slug,
             media_type.trim().to_lowercase(),
             suffix

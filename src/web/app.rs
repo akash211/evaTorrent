@@ -1370,9 +1370,17 @@ async fn discover_media(
             json!("India OTT data is approximate (JustWatch search) unless TMDB_API_KEY is configured."),
         );
     }
-    state
-        .discover_cache
-        .set(&dq.q, &dq.media_type, dq.year, &data);
+    // Never cache an empty answer: it is usually a transient provider failure.
+    if data
+        .get("total_found")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        > 0
+    {
+        state
+            .discover_cache
+            .set(&dq.q, &dq.media_type, dq.year, &data);
+    }
     Ok(Json(data))
 }
 

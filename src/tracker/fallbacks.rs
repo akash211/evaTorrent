@@ -69,7 +69,7 @@ pub fn read_cached(base_dir: &Path) -> (Vec<String>, f64, String) {
 }
 
 pub async fn refresh_fallback_trackers(base_dir: &Path) -> anyhow::Result<Vec<String>> {
-    let client = reqwest::Client::builder()
+    let client = crate::net::client_builder(30.0)
         .timeout(Duration::from_secs(15))
         .user_agent("evaTorrent/1.0")
         .build()?;
