@@ -13,7 +13,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
   <script src="https://accounts.google.com/gsi/client" async defer></script>
-  <link rel="stylesheet" href="/static/style.css?v=1.0.1" />
+  <link rel="stylesheet" href="/static/style.css?v=1.1.3" />
 </head>
 <body>
   <div class="app-container">
@@ -27,7 +27,7 @@
         </div>
         <div class="brand-text">
           <h1>evaTorrent</h1>
-          <span class="version-tag">v1.0.0 • Rust/Tokio</span>
+          <span class="version-tag">v1.1.0 • Rust/Tokio</span>
         </div>
       </div>
 
@@ -57,25 +57,25 @@
       </div>
 
       <div class="nav-view-switcher">
-        <button id="nav-btn-live" class="view-tab-btn active" onclick="switchMainView('live')">
+        <button id="nav-btn-live" class="view-tab-btn active" title="Live Swarm (1)" onclick="switchMainView('live')">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M3 12h18M3 6h18M3 18h18"/></svg>
-          Live Swarm
+          <span class="tab-label">Live Swarm</span>
         </button>
-        <button id="nav-btn-search" class="view-tab-btn" onclick="switchMainView('search')">
+        <button id="nav-btn-search" class="view-tab-btn" title="Torrent Search (2)" onclick="switchMainView('search')">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-          Torrent Search 🔍
+          <span class="tab-label">Torrent Search 🔍</span>
         </button>
-        <button id="nav-btn-discover" class="view-tab-btn" onclick="switchMainView('discover')">
+        <button id="nav-btn-discover" class="view-tab-btn" title="Discover (3)" onclick="switchMainView('discover')">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>
-          Discover ✨
+          <span class="tab-label">Discover ✨</span>
         </button>
-        <button id="nav-btn-subtitles" class="view-tab-btn" onclick="switchMainView('subtitles')">
+        <button id="nav-btn-subtitles" class="view-tab-btn" title="Subtitles (4)" onclick="switchMainView('subtitles')">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.5"><rect x="2" y="4" width="20" height="16" rx="2"/><line x1="6" y1="15" x2="18" y2="15"/><line x1="9" y1="19" x2="15" y2="19"/></svg>
-          Subtitles 💬
+          <span class="tab-label">Subtitles 💬</span>
         </button>
-        <button id="nav-btn-analytics" class="view-tab-btn" onclick="switchMainView('analytics')">
+        <button id="nav-btn-analytics" class="view-tab-btn" title="Swarm Analytics (5)" onclick="switchMainView('analytics')">
           <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
-          Swarm Analytics 📊
+          <span class="tab-label">Swarm Analytics 📊</span>
         </button>
       </div>
 
@@ -89,8 +89,9 @@
             <line x1="12" y1="5" x2="12" y2="19"></line>
             <line x1="5" y1="12" x2="19" y2="12"></line>
           </svg>
-          Add Torrent
+          <span class="add-label">Add Torrent</span>
         </button>
+      </div>
     </header>
 
     <!-- Mobile Live Stats Strip (visible on mobile / tablet) -->
@@ -887,7 +888,7 @@
     </nav>
   </div>
 
-  <script src="/static/app.js?v=1.0.0"></script>
-  <script src="/static/enhancements.js?v=1.0.1"></script>
+  <script src="/static/app.js?v=1.1.0"></script>
+  <script src="/static/enhancements.js?v=1.1.0"></script>
 </body>
 </html>

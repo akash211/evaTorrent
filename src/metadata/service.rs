@@ -812,6 +812,13 @@ pub async fn lookup_media(
         s += 0.02 * (n_sources.saturating_sub(1)) as f64;
         s
     };
+    // When something matches the title well, drop loosely related extras
+    // ("Nobody", "Nobody Knows" for "mr nobody"). Typos keep everything.
+    let rel_of =
+        |v: &Value| title_parsed.relevance(v.get("title").and_then(|x| x.as_str()).unwrap_or(""));
+    if filtered.iter().any(|v| rel_of(v) >= 0.85) {
+        filtered.retain(|v| rel_of(v) >= 0.6);
+    }
     filtered.sort_by(|a, b| {
         score(b)
             .partial_cmp(&score(a))

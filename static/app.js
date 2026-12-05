@@ -1532,7 +1532,8 @@ async function executeTorrentSearch(forceRefresh = false) {
             </svg>
           </div>
           <h3>No torrents found for "${escapeHtml(query)}"</h3>
-          <p>Try different keywords, check your spelling, or switch the category filter to "All".</p>
+          <p>Try just the title (e.g. <em>Mr Nobody</em> instead of a full sentence), switch the category to "All", or look the title up in
+            <a href="#" class="highlight-cyan" onclick="event.preventDefault(); openDiscoverFor(${JSON.stringify(query).replace(/"/g, '&quot;')})">Discover</a> to get its exact name and year.</p>
         `;
         emptyEl.classList.remove('hidden');
       }
@@ -1553,7 +1554,9 @@ async function executeTorrentSearch(forceRefresh = false) {
       if (audio.hindi && audio.english) langNote = ' • Hindi + English (dual-audio first)';
       else if (audio.hindi) langNote = ' • 🇮🇳 Hindi / Dual-Audio only';
       else if (audio.english) langNote = ' • 🇬🇧 English preferred';
-      statusText.textContent = `Found ${data.total_found} torrents (showing ${results.length}) in ${elapsedTotal}s${sourceNote}${langNote}`;
+      const interp = data.interpreted_as && data.interpreted_as.toLowerCase() !== query.trim().toLowerCase()
+        ? ` • searched as "${data.interpreted_as}"` : '';
+      statusText.textContent = `Found ${data.total_found} torrents (showing ${results.length}) in ${elapsedTotal}s${sourceNote}${interp}${langNote}`;
     }
     statusBar?.classList.remove('hidden');
 
@@ -1569,8 +1572,10 @@ async function executeTorrentSearch(forceRefresh = false) {
         const dateStr = item.added_date ? ` • ${escapeHtml(item.added_date)}` : '';
         const encodedMagnet = encodeURIComponent(item.magnet_uri);
         const encodedTitle = encodeURIComponent(item.title);
+        let sourceHost = '';
+        try { sourceHost = item.source_url ? new URL(item.source_url).hostname.replace(/^www\./, '') : ''; } catch (_) { sourceHost = ''; }
         const sourceHtml = item.source_url
-          ? `<div class="search-source-row"><span class="search-source-label">Source:</span> <a href="${escapeHtml(item.source_url)}" target="_blank" rel="noopener noreferrer" class="search-source-link">${escapeHtml(item.source_url)}</a></div>`
+          ? `<div class="search-source-row"><span class="search-source-label">Source:</span> <a href="${escapeHtml(item.source_url)}" target="_blank" rel="noopener noreferrer" class="search-source-link" title="${escapeHtml(item.source_url)}">${escapeHtml(sourceHost || item.source_url)} ↗</a></div>`
           : '';
 
         // Health score badge
@@ -1582,8 +1587,8 @@ async function executeTorrentSearch(forceRefresh = false) {
         const healthBadge = `<span title="Health: ${(hs * 100).toFixed(0)}% (${healthLabel})" style="display:inline-flex;align-items:center;gap:3px;font-size:0.7rem;color:${healthColor};margin-left:6px;"><span style="width:7px;height:7px;border-radius:50%;background:${healthColor};display:inline-block;"></span>${(hs * 100).toFixed(0)}%</span>`;
 
         return `
-          <tr>
-            <td>
+          <tr class="search-row">
+            <td class="td-title">
               <div class="search-title-cell">
                 <span class="search-title-text" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</span>
                 <div class="search-meta-row">
@@ -1594,21 +1599,21 @@ async function executeTorrentSearch(forceRefresh = false) {
                 ${sourceHtml}
               </div>
             </td>
-            <td><strong>${escapeHtml(item.size_formatted)}</strong></td>
-            <td>
+            <td class="td-size" data-label="Size"><strong>${escapeHtml(item.size_formatted)}</strong></td>
+            <td class="td-seeds" data-label="Seeds">
               <span class="${seedersClass}">
                 <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="18 15 12 9 6 15"/></svg>
                 ${item.seeders}
               </span>
             </td>
-            <td>
+            <td class="td-peers" data-label="Peers">
               <span class="badge-leechers">
                 <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"/></svg>
                 ${item.leechers}
               </span>
             </td>
-            <td><span style="color: var(--text-muted); font-size: 0.8rem;">${escapeHtml(item.provider)}</span></td>
-            <td style="text-align: right;">
+            <td class="td-source"><span style="color: var(--text-muted); font-size: 0.8rem;">${escapeHtml(item.provider)}</span></td>
+            <td class="td-actions" style="text-align: right;">
               <div class="search-actions-group">
                 <button class="btn-download-action" onclick="downloadSearchResult('${encodedMagnet}', '${encodedTitle}')" title="Add to evaTorrent and start download">
                   <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
@@ -1914,7 +1919,9 @@ function renderDiscoverCard(item, idx, saved) {
   const langs = (item.languages || []).length ? escapeHtml(item.languages.join(', ')) : '—';
   const overview = item.overview ? escapeHtml(String(item.overview).slice(0, 600)) : '<em>No summary available.</em>';
   const poster = item.poster_url ? `<img src="${escapeHtml(item.poster_url)}" alt="poster" class="discover-poster" loading="lazy" onerror="this.style.display='none'"/>` : '<div class="discover-poster discover-poster-fallback">🎬</div>';
-  const imdb = item.imdb_rating !== null && item.imdb_rating !== undefined ? `⭐ ${escapeHtml(String(item.imdb_rating))}` : (item.metascore ? `Ⓜ️ ${escapeHtml(String(item.metascore))}` : '—');
+  const imdb = item.imdb_rating !== null && item.imdb_rating !== undefined
+    ? `⭐ ${escapeHtml(String(item.imdb_rating))}`
+    : (item.tmdb_rating ? `⭐ ${escapeHtml(Number(item.tmdb_rating).toFixed(1))} (TMDB)` : (item.metascore ? `Ⓜ️ ${escapeHtml(String(item.metascore))}` : '—'));
   const rt = item.rotten_tomatoes ? escapeHtml(String(item.rotten_tomatoes)) : '—';
   const imdbLink = item.imdb_url ? `<a href="${escapeHtml(item.imdb_url)}" target="_blank" rel="noopener">IMDb ↗</a>` : '';
   const rtLink = item.rottentomatoes_url || item.rotten_tomatoes_url ? `<a href="${escapeHtml(item.rottentomatoes_url || item.rotten_tomatoes_url)}" target="_blank" rel="noopener">Rotten Tomatoes ↗</a>` : '';
@@ -1994,7 +2001,9 @@ function renderDiscoverResults(data) {
 
   const yearNote = data.year ? ` • year ${escapeHtml(String(data.year))}` : '';
   const cacheNote = data.is_cached ? ' [Cached]' : '';
-  if (statusText) statusText.textContent = `Found ${data.total_found || 0} result(s) for "${data.query}"${yearNote} in ${data.elapsed_seconds || '?'}s${cacheNote}`;
+  const interpNote = data.interpreted_as && data.interpreted_as.toLowerCase() !== String(data.query || '').toLowerCase()
+    ? ` • searched as "${data.interpreted_as}"` : '';
+  if (statusText) statusText.textContent = `Found ${data.total_found || 0} result(s) for "${data.query}"${yearNote}${interpNote} in ${data.elapsed_seconds || '?'}s${cacheNote}`;
   if (statusBar) statusBar.classList.remove('hidden');
 
   if (!results.length) {
@@ -2017,10 +2026,20 @@ function discoverToTorrentSearch(idx) {
   const item = lastDiscoverResults[idx];
   if (!item) return;
   const input = document.getElementById('indexer-search-query');
-  if (input) input.value = item.title || '';
+  // Movies are released once, so the year pins the right film ("Hostel 2005"
+  // vs "Hostel Part II"); TV releases are tagged by season instead.
+  const withYear = item.type === 'movie' && item.year ? `${item.title} ${item.year}` : (item.title || '');
+  if (input) input.value = withYear;
   switchMainView('search');
   executeTorrentSearch(false);
-  showToast(`Searching torrents for "${item.title}"`, 'info');
+  showToast(`Searching torrents for "${withYear}"`, 'info');
+}
+
+function openDiscoverFor(query) {
+  const input = document.getElementById('discover-search-query');
+  if (input) input.value = query || '';
+  switchMainView('discover');
+  executeDiscoverSearch(false);
 }
 
 async function saveDiscoverResult(idx) {

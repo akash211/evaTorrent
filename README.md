@@ -35,6 +35,18 @@ evaTorrent v1.0.0 (`rust-rewrite` branch) replaces the Python `asyncio` runtime 
 
 ---
 
+## v1.1.0: Search That Works Like a Search Engine
+
+- **Type it like Google**: `mr nobody 2009 movie`, `watch inception online`, `law and order svu season 2` are understood. Intent words are dropped, the year and `SxxEyy` are pulled out, and both the specific and plain-title forms are searched.
+- **Works behind ISP blocks**: every outbound lookup resolves through DNS-over-HTTPS (Cloudflare, then Google), falling back to system DNS. Set `EVA_DOH=0` to turn this off.
+- **Indexes**: The Pirate Bay, YTS, Knaben (meta-index over 1337x, Nyaa, EZTV, TorrentGalaxy and more), Torrents-CSV and BitSearch. Each has its own deadline, so one slow site never stalls a search.
+- **Ranking**: exact title (and year) matches first, then swarm health; unrelated and adult results are filtered out; typos are recovered through IMDb ("the 4oses" finds *The Roses*).
+- **Discover** uses `TMDB_API_KEY` when set, plus keyless IMDb, YTS, TVMaze, OpenLibrary and Steam, merges duplicates and tolerates ±1 release year.
+- **Responsive UI**: no sideways scrolling from 375 px phones to wide desktops; search results become cards on phones.
+- `cargo run --example search_probe` replays real past searches against the live indexes.
+
+---
+
 ## Quickstart with Cargo (Local)
 
 ```bash

@@ -2713,3 +2713,291 @@ input[type="number"].timeout-select { cursor: text; }
   .bulk-actions { width: 100%; }
   .spark-pill { display: none; }
 }
+
+/* ==========================================================================
+   Responsive layer (v1.1)
+   Fixes horizontal overflow at every width, compacts the top bar on laptops
+   and tablets, and turns wide result tables into cards on phones.
+   ========================================================================== */
+
+html, body {
+  max-width: 100%;
+  overflow-x: hidden;
+}
+
+.navbar {
+  gap: 12px;
+  min-width: 0;
+}
+.navbar > * {
+  min-width: 0;
+}
+.nav-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+}
+.nav-user-group {
+  min-width: 0;
+}
+.user-badge {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: inline-block;
+  vertical-align: middle;
+}
+.view-tab-btn {
+  white-space: nowrap;
+}
+.search-input-wrapper input {
+  min-width: 0;
+}
+.category-pills {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.category-pills::-webkit-scrollbar {
+  display: none;
+}
+.search-source-link {
+  word-break: break-all;
+}
+.search-title-text {
+  overflow-wrap: anywhere;
+}
+:focus-visible {
+  outline: 2px solid var(--accent-cyan);
+  outline-offset: 2px;
+}
+
+/* Large laptops: drop the least useful telemetry first. */
+@media (max-width: 1700px) and (min-width: 769px) {
+  .spark-pill {
+    display: none !important;
+  }
+  .user-badge {
+    max-width: 150px;
+  }
+  .view-tab-btn .tab-label {
+    display: none;
+  }
+  .view-tab-btn {
+    padding: 8px 10px;
+  }
+  .view-tab-btn.active .tab-label {
+    display: inline;
+  }
+}
+
+@media (max-width: 1500px) and (min-width: 769px) {
+  #sys-res-pill {
+    display: none !important;
+  }
+}
+
+/* Laptops / landscape tablets: icon-only view tabs, fewer pills. */
+@media (max-width: 1280px) and (min-width: 769px) {
+  .navbar {
+    padding: 12px 20px;
+  }
+  #sys-res-pill,
+  .version-tag {
+    display: none !important;
+  }
+  .view-tab-btn .tab-label {
+    display: none;
+  }
+  .view-tab-btn {
+    padding: 8px 10px;
+  }
+  .view-tab-btn.active .tab-label {
+    display: inline;
+  }
+  .td-source,
+  .search-table th:nth-child(5) {
+    display: none;
+  }
+}
+
+/* Portrait tablets: put the view switcher on its own scrollable row. */
+@media (max-width: 1024px) and (min-width: 769px) {
+  .navbar {
+    flex-wrap: wrap;
+  }
+  .nav-stats {
+    order: 2;
+  }
+  .nav-view-switcher {
+    order: 3;
+    width: 100%;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .view-tab-btn .tab-label {
+    display: inline;
+  }
+  .view-tab-btn {
+    flex: 1 0 auto;
+    justify-content: center;
+  }
+  .nav-actions {
+    order: 1;
+    margin-left: auto;
+  }
+  .user-badge {
+    display: none !important;
+  }
+}
+
+/* Phones */
+@media (max-width: 768px) {
+  .navbar {
+    flex-wrap: nowrap;
+  }
+  .brand {
+    flex-shrink: 0;
+  }
+  .user-badge {
+    display: none !important;
+  }
+  .nav-user-group .btn {
+    padding: 6px 10px;
+    min-height: 38px;
+  }
+  .search-input-wrapper {
+    gap: 8px;
+  }
+  .search-input-wrapper input {
+    flex: 1 1 auto;
+    width: auto;
+  }
+  #btn-search-exec {
+    flex: 0 0 auto;
+  }
+
+  /* Results table -> stacked cards */
+  .search-table-wrapper {
+    overflow: visible;
+    border: none;
+    background: transparent;
+  }
+  .search-table,
+  .search-table tbody {
+    display: block;
+    width: 100%;
+    min-width: 0 !important;
+  }
+  .search-table thead {
+    display: none;
+  }
+  .search-table tr.search-row {
+    display: grid;
+    grid-template-columns: auto auto auto minmax(0, 1fr);
+    width: 100%;
+    box-sizing: border-box;
+    min-width: 0;
+    gap: 8px 14px;
+    align-items: center;
+    padding: 14px;
+    margin-bottom: 10px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+  }
+  .search-table tr.search-row td {
+    display: block;
+    padding: 0;
+    border: none;
+    width: auto !important;
+  }
+  .search-table tr.search-row td.td-title {
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+  .search-table tr.search-row .search-title-text {
+    display: block;
+    white-space: normal;
+  }
+  .search-table tr.search-row .search-meta-row {
+    flex-wrap: wrap;
+  }
+  .search-table tr.search-row td.td-size,
+  .search-table tr.search-row td.td-seeds,
+  .search-table tr.search-row td.td-peers {
+    font-size: 0.85rem;
+  }
+  .search-table tr.search-row td.td-source {
+    display: none;
+  }
+  .search-table tr.search-row td.td-actions {
+    grid-column: 1 / -1;
+    min-width: 0;
+    text-align: left !important;
+  }
+  .search-table tr.search-row .search-actions-group {
+    display: grid;
+    grid-template-columns: 2fr 1fr 1fr;
+    gap: 8px;
+    width: 100%;
+  }
+  .search-table tr.search-row .search-actions-group > * {
+    justify-content: center;
+    min-height: 40px;
+    width: 100%;
+  }
+  .search-source-row {
+    display: none;
+  }
+  .search-cache-banner,
+  .search-suggestion-box {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+}
+
+@media (max-width: 600px) {
+  #view-pane-subtitles .search-input-wrapper {
+    flex-wrap: wrap;
+  }
+  #subtitle-video-select {
+    min-width: 0;
+    width: calc(100% - 40px);
+  }
+  #btn-subtitle-search {
+    width: 100%;
+  }
+  #subtitle-query-override {
+    min-width: 0 !important;
+    flex: 1 1 100%;
+  }
+  .search-options {
+    flex-wrap: wrap;
+  }
+}
+
+@media (max-width: 380px) {
+  .brand-text h1 {
+    font-size: 1rem;
+  }
+  .add-label {
+    display: none;
+  }
+  .search-table tr.search-row .search-actions-group {
+    grid-template-columns: 1fr 1fr;
+  }
+  .search-table tr.search-row .search-actions-group > :first-child {
+    grid-column: 1 / -1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}
