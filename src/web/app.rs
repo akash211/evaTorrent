@@ -133,7 +133,7 @@ impl AppState {
             .map(|s| s.trim().to_string())
     }
 
-    fn require_user(
+    pub(crate) fn require_user(
         &self,
         headers: &HeaderMap,
         query_token: Option<&str>,
@@ -150,6 +150,15 @@ impl AppState {
                 Json(json!({"detail": "UNAUTHORIZED"})),
             ));
         };
+        if token.starts_with(crate::web::agent::TOKEN_PREFIX) {
+            // API tokens are deliberately limited to the /api/agent endpoints.
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(
+                    json!({"detail": "API tokens can only call /api/agent/* endpoints. See GET /api/agent for the list."}),
+                ),
+            ));
+        }
         self.session_manager.verify_token(&token).ok_or_else(|| {
             (
                 StatusCode::UNAUTHORIZED,
@@ -158,7 +167,39 @@ impl AppState {
         })
     }
 
-    fn check_rate_limit(
+    /// Accepts either a signed-in browser session or an API token
+    /// (`Authorization: Bearer eva_...`). Returns a label for logging.
+    pub(crate) fn require_agent(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<String, (StatusCode, Json<Value>)> {
+        if !self.auth_config.is_setup_done() {
+            return Err(api_err(StatusCode::UNAUTHORIZED, "SETUP_REQUIRED"));
+        }
+        let Some(token) = self.extract_token(headers, None) else {
+            return Err(api_err(
+                StatusCode::UNAUTHORIZED,
+                "Missing token. Send 'Authorization: Bearer <token>'.",
+            ));
+        };
+        if token.starts_with(crate::web::agent::TOKEN_PREFIX) {
+            let hash = crate::web::agent::hash_token(&token);
+            if let Some((_, name)) = self.database.verify_api_token(&hash) {
+                return Ok(format!("token:{}", name));
+            }
+            // Slow down token guessing.
+            self.check_rate_limit(headers, 10, 60.0)?;
+            return Err(api_err(
+                StatusCode::UNAUTHORIZED,
+                "Invalid or revoked API token.",
+            ));
+        }
+        self.session_manager
+            .verify_token(&token)
+            .ok_or_else(|| api_err(StatusCode::UNAUTHORIZED, "INVALID_OR_EXPIRED_SESSION"))
+    }
+
+    pub(crate) fn check_rate_limit(
         &self,
         headers: &HeaderMap,
         max_requests: usize,
@@ -192,7 +233,7 @@ impl AppState {
     }
 }
 
-fn api_err(status: StatusCode, detail: impl Into<String>) -> (StatusCode, Json<Value>) {
+pub(crate) fn api_err(status: StatusCode, detail: impl Into<String>) -> (StatusCode, Json<Value>) {
     (status, Json(json!({ "detail": detail.into() })))
 }
 
@@ -297,6 +338,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/subtitles/download", post(download_subtitle))
         .route("/api/ui/event", post(ui_event))
         .route("/ws", get(ws_handler))
+        .merge(crate::web::agent::routes())
         .nest_service("/static", static_service)
         .layer(CorsLayer::permissive())
         .with_state(state)

@@ -47,6 +47,14 @@ evaTorrent v1.0.0 (`rust-rewrite` branch) replaces the Python `asyncio` runtime 
 
 ---
 
+## v1.2.0: Let an AI agent download for you
+
+- **API tokens**: click **API** in the top bar to create a token for an agent (shown once, stored hashed, revocable). A token can only search, look titles up, start downloads into the configured download folder and read progress. It can't delete, change settings or manage tokens.
+- **Agent endpoints** under `/api/agent/*`; see [docs/AGENT_API.md](docs/AGENT_API.md). The API screen also gives you ready-to-paste instructions for your agent.
+- **Fix**: the whole app froze when a download reached its last few pieces (endgame re-sent the same requests in a tight loop). Downloads now finish cleanly.
+
+---
+
 ## Quickstart with Cargo (Local)
 
 ```bash

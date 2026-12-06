@@ -311,19 +311,32 @@ impl PeerConnection {
             let blocks = self
                 .piece_manager
                 .next_requests(&self.peer_key, available_slots);
-            if !blocks.is_empty() {
+            // In endgame the picker hands out the same outstanding blocks on every
+            // call. Only send ones this peer isn't already waiting on; otherwise this
+            // loop re-sends them without ever awaiting and pins the runtime.
+            let fresh: Vec<_> = {
+                let mut pending = self.pending_requests.lock().unwrap();
+                blocks
+                    .into_iter()
+                    .filter(|b| match pending.entry((b.piece_index, b.begin)) {
+                        std::collections::hash_map::Entry::Occupied(_) => false,
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            v.insert(now);
+                            true
+                        }
+                    })
+                    .collect()
+            };
+            if !fresh.is_empty() {
                 idle_ticks = 0;
-                for block in blocks {
-                    self.pending_requests
-                        .lock()
-                        .unwrap()
-                        .insert((block.piece_index, block.begin), now);
+                for block in fresh {
                     self.send_message(&PeerMessage::Request {
                         index: block.piece_index as u32,
                         begin: block.begin,
                         length: block.length,
                     });
                 }
+                tokio::task::yield_now().await;
             } else {
                 idle_ticks = (idle_ticks + 1).min(4);
                 let delay_ms = (100u64 * (1 << idle_ticks.min(3))).min(1000);

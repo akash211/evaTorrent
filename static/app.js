@@ -2313,3 +2313,133 @@ async function downloadSubtitleResult(i) {
     showToast('Subtitle download failed: ' + err.message, 'error');
   }
 }
+
+
+// ---------------------------------------------------------------------------
+// API tokens for AI agents
+// ---------------------------------------------------------------------------
+
+let lastCreatedToken = '';
+
+function openTokensModal() {
+  document.getElementById('modal-tokens')?.classList.remove('hidden');
+  document.getElementById('token-reveal')?.classList.add('hidden');
+  lastCreatedToken = '';
+  loadApiTokens();
+  setTimeout(() => document.getElementById('token-name-input')?.focus(), 50);
+}
+
+function closeTokensModal() {
+  document.getElementById('modal-tokens')?.classList.add('hidden');
+  const v = document.getElementById('token-reveal-value');
+  if (v) v.textContent = '';
+  lastCreatedToken = '';
+}
+
+function fmtWhen(ts) {
+  if (!ts) return 'never';
+  const d = new Date(ts * 1000);
+  return `${d.toLocaleDateString()} ${d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
+}
+
+async function loadApiTokens() {
+  const list = document.getElementById('tokens-list');
+  if (!list) return;
+  try {
+    const res = await fetch('/api/tokens');
+    if (!res.ok) throw new Error('Could not load tokens');
+    const data = await res.json();
+    const tokens = data.tokens || [];
+    const dirEl = document.getElementById('tokens-download-dir');
+    if (dirEl && data.download_dir) dirEl.textContent = data.download_dir;
+    if (!tokens.length) {
+      list.innerHTML = '<p class="tokens-empty">No tokens yet.</p>';
+      return;
+    }
+    list.innerHTML = tokens.map(t => `
+      <div class="token-row ${t.active ? '' : 'revoked'}">
+        <div class="token-main">
+          <div class="token-name">${escapeHtml(t.name)}</div>
+          <div class="token-meta"><code>${escapeHtml(t.prefix)}…</code> • created ${fmtWhen(t.created_at)} • last used ${fmtWhen(t.last_used_at)} • ${t.use_count} calls</div>
+        </div>
+        ${t.active
+          ? `<button class="btn btn-secondary btn-sm btn-danger-outline" onclick="revokeApiToken(${t.id}, ${JSON.stringify(t.name).replace(/"/g, '&quot;')})">Revoke</button>`
+          : '<span class="token-revoked-tag">Revoked</span>'}
+      </div>`).join('');
+  } catch (e) {
+    list.innerHTML = `<p class="tokens-empty">${escapeHtml(e.message)}</p>`;
+  }
+}
+
+function agentInstructions(token) {
+  const base = window.location.origin;
+  return `You can download movies and TV series for me through my evaTorrent server.
+Base URL: ${base}
+Send this header on every request: Authorization: Bearer ${token}
+
+1. Search: GET ${base}/api/agent/search?q=<title + year for movies, or title + SxxEyy / "season N" for series>&category=movies|series|all
+   Results are ranked best first. Prefer many seeders and a sensible size (1-3 GB for a 1080p movie).
+2. Download: POST ${base}/api/agent/download with JSON {"info_hash": "<from search>"}
+   (or {"query": "Mr Nobody 2009"} to let the server pick the best match).
+3. Progress: GET ${base}/api/agent/torrents/<info_hash>
+Not sure of the exact title or year? GET ${base}/api/agent/discover?q=<name>
+Full reference: GET ${base}/api/agent
+Confirm with me before downloading anything larger than 20 GB.`;
+}
+
+async function createApiToken() {
+  const input = document.getElementById('token-name-input');
+  const name = (input?.value || '').trim();
+  if (!name) {
+    showToast('Give the token a name first', 'info');
+    input?.focus();
+    return;
+  }
+  try {
+    const res = await fetch('/api/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || 'Could not create token');
+    lastCreatedToken = data.token;
+    document.getElementById('token-reveal-value').textContent = data.token;
+    document.getElementById('token-howto-text').textContent = agentInstructions(data.token);
+    document.getElementById('token-reveal')?.classList.remove('hidden');
+    if (input) input.value = '';
+    loadApiTokens();
+  } catch (e) {
+    showToast(e.message, 'error');
+  }
+}
+
+async function copyText(text, okMsg) {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(okMsg, 'success');
+  } catch (_) {
+    showToast('Copy failed; select the text and copy it manually', 'error');
+  }
+}
+
+function copyNewToken() {
+  if (lastCreatedToken) copyText(lastCreatedToken, 'Token copied');
+}
+
+function copyAgentInstructions() {
+  if (lastCreatedToken) copyText(agentInstructions(lastCreatedToken), 'Instructions copied');
+}
+
+async function revokeApiToken(id, name) {
+  if (!window.confirm(`Revoke "${name}"? Any agent using it will lose access immediately.`)) return;
+  try {
+    const res = await fetch(`/api/tokens/${id}`, { method: 'DELETE' });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || 'Could not revoke token');
+    showToast(`Revoked "${name}"`, 'success');
+    loadApiTokens();
+  } catch (e) {
+    showToast(e.message, 'error');
+  }
+}

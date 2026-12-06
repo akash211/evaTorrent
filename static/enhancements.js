@@ -503,7 +503,7 @@
     var tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : '';
     var typing = tag === 'input' || tag === 'textarea' || tag === 'select' || (ev.target && ev.target.isContentEditable);
     if (ev.key === 'Escape') {
-      ['modal-add', 'modal-delete', 'modal-speed', 'modal-player'].forEach(function (id) {
+      ['modal-add', 'modal-delete', 'modal-speed', 'modal-player', 'modal-tokens'].forEach(function (id) {
         var m = evaEl(id); if (m) m.classList.add('hidden');
       });
       evaPendingDelete = null; evaPendingSpeed = null;

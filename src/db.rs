@@ -163,7 +163,19 @@ impl Database {
             );
 
             CREATE INDEX IF NOT EXISTS idx_discover_saved_type ON discover_saved(media_type);
-            CREATE INDEX IF NOT EXISTS idx_discover_saved_saved_at ON discover_saved(saved_at);",
+            CREATE INDEX IF NOT EXISTS idx_discover_saved_saved_at ON discover_saved(saved_at);
+
+            CREATE TABLE IF NOT EXISTS api_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                prefix TEXT NOT NULL,
+                created_by TEXT NOT NULL DEFAULT '',
+                created_at REAL NOT NULL,
+                last_used_at REAL,
+                use_count INTEGER NOT NULL DEFAULT 0,
+                revoked_at REAL
+            );",
         )?;
 
         // Lightweight column migrations for older DBs
@@ -751,6 +763,88 @@ impl Database {
     // -------------------------------------------------------------------------
     // Discover Saved Library
     // -------------------------------------------------------------------------
+
+    // ---------------------------------------------------------------------
+    // API tokens (for AI agents / scripts). Only a SHA-256 hash is stored.
+    // ---------------------------------------------------------------------
+
+    pub fn create_api_token(
+        &self,
+        name: &str,
+        token_hash: &str,
+        prefix: &str,
+        created_by: &str,
+    ) -> Option<i64> {
+        let conn = self.conn.lock().ok()?;
+        conn.execute(
+            "INSERT INTO api_tokens (name, token_hash, prefix, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![name, token_hash, prefix, created_by, now_unix_secs()],
+        )
+        .ok()?;
+        Some(conn.last_insert_rowid())
+    }
+
+    /// Returns (id, name) of an active token matching the hash and records the use.
+    pub fn verify_api_token(&self, token_hash: &str) -> Option<(i64, String)> {
+        let conn = self.conn.lock().ok()?;
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT id, name FROM api_tokens WHERE token_hash = ?1 AND revoked_at IS NULL",
+                params![token_hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some((id, _)) = &row {
+            let _ = conn.execute(
+                "UPDATE api_tokens SET last_used_at = ?1, use_count = use_count + 1 WHERE id = ?2",
+                params![now_unix_secs(), id],
+            );
+        }
+        row
+    }
+
+    pub fn list_api_tokens(&self) -> Vec<Value> {
+        let Ok(conn) = self.conn.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT id, name, prefix, created_by, created_at, last_used_at, use_count, revoked_at
+             FROM api_tokens ORDER BY revoked_at IS NOT NULL, created_at DESC",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "name": r.get::<_, String>(1)?,
+                "prefix": r.get::<_, String>(2)?,
+                "created_by": r.get::<_, String>(3)?,
+                "created_at": r.get::<_, f64>(4)?,
+                "last_used_at": r.get::<_, Option<f64>>(5)?,
+                "use_count": r.get::<_, i64>(6)?,
+                "revoked_at": r.get::<_, Option<f64>>(7)?,
+                "active": r.get::<_, Option<f64>>(7)?.is_none(),
+            }))
+        });
+        match rows {
+            Ok(it) => it.filter_map(|x| x.ok()).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn revoke_api_token(&self, id: i64) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.execute(
+            "UPDATE api_tokens SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+            params![now_unix_secs(), id],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
+    }
 
     pub fn save_discover_item(&self, item: &Value, remarks: &str) -> Value {
         let now = now_unix_secs();

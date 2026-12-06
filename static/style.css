@@ -3001,3 +3001,132 @@ html, body {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* API tokens modal */
+.btn-tokens {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.tokens-card {
+  width: min(640px, 94vw);
+}
+.tokens-intro {
+  color: var(--text-secondary);
+  font-size: 0.88rem;
+  line-height: 1.5;
+  margin: 0 0 14px;
+}
+.tokens-intro code,
+.token-meta code {
+  color: var(--accent-cyan);
+  word-break: break-all;
+}
+.tokens-create-row {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.tokens-create-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  padding: 10px 12px;
+}
+.token-reveal {
+  border: 1px solid var(--accent-cyan);
+  border-radius: var(--radius-md);
+  padding: 12px;
+  margin-bottom: 14px;
+  background: rgba(34, 211, 238, 0.06);
+}
+.token-reveal-head {
+  font-weight: 600;
+  font-size: 0.85rem;
+  margin-bottom: 8px;
+}
+.token-reveal-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.token-reveal-row code {
+  flex: 1 1 auto;
+  min-width: 0;
+  word-break: break-all;
+  font-size: 0.82rem;
+  user-select: all;
+}
+.token-howto {
+  margin-top: 10px;
+  font-size: 0.82rem;
+}
+.token-howto summary {
+  cursor: pointer;
+  color: var(--accent-cyan);
+}
+.token-howto pre {
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+  max-height: 220px;
+  overflow: auto;
+  font-size: 0.76rem;
+}
+.tokens-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.token-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  background: var(--bg-surface);
+}
+.token-row.revoked {
+  opacity: 0.55;
+}
+.token-main {
+  min-width: 0;
+}
+.token-name {
+  font-weight: 600;
+}
+.token-meta {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+.token-revoked-tag {
+  font-size: 0.75rem;
+  color: var(--text-muted);
+}
+.btn-danger-outline:hover {
+  border-color: var(--accent-danger, #f87171);
+  color: var(--accent-danger, #f87171);
+}
+.tokens-empty {
+  color: var(--text-muted);
+  font-size: 0.85rem;
+}
+@media (max-width: 768px) {
+  .tokens-label {
+    display: none;
+  }
+  .tokens-create-row {
+    flex-direction: column;
+  }
+  .token-row {
+    flex-wrap: wrap;
+  }
+}
