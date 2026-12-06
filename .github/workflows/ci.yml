@@ -67,26 +67,23 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
 
-      - name: Build and Push Docker Image
+      - name: Build Image for Verification (not pushed)
         uses: docker/build-push-action@v7
         with:
           context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          # Dedicated scope: keeps the rust-rewrite layer chains isolated from
-          # the stale python-era blobs still sitting in the repo GHA cache
-          # (that pipeline's Dockerfile/workflow differ, so blind reuse is unsafe).
+          load: true
+          push: false
+          tags: evatorrent:ci-verify
           cache-from: type=gha,scope=evatorrent-rust
-          cache-to: type=gha,mode=max,scope=evatorrent-rust
 
       # Regression gate for the 2026-10-16 incident where dependency-cache stub
       # compilation shipped a `fn main() {}` binary as the engine: CI was green,
-      # image pushed, container exited instantly with no logs.
+      # image pushed, container exited instantly with no logs. It runs BEFORE the
+      # push so a bad build never reaches Docker Hub (it recurred on 2026-12-06
+      # and :latest was published before the old post-push gate caught it).
       - name: Verify Runtime Image (stub-binary regression gate)
         run: |
-          IMAGE="akashkece/evatorrent:sha-${GITHUB_SHA::7}"
-          docker pull "$IMAGE"
+          IMAGE="evatorrent:ci-verify"
 
           # 1) Binary sanity: must be the real engine (multi-MB), not a ~324 KB
           #    `fn main() {}` stub.
@@ -122,3 +119,16 @@ jobs:
           fi
           echo "Smoke test passed: binary boots and serves /api/auth/status"
           docker stop eva-smoke >/dev/null
+
+      - name: Build and Push Docker Image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Dedicated scope: keeps the rust-rewrite layer chains isolated from
+          # the stale python-era blobs still sitting in the repo GHA cache
+          # (that pipeline's Dockerfile/workflow differ, so blind reuse is unsafe).
+          cache-from: type=gha,scope=evatorrent-rust
+          cache-to: type=gha,mode=max,scope=evatorrent-rust

@@ -20,13 +20,23 @@ RUN mkdir -p src && echo "fn main() {}" > src/main.rs && printf "// lib\n" > src
     && rm -rf src \
     && rm -rf target/release/evatorrent target/release/libevatorrent.rlib \
        target/release/deps/evatorrent-* target/release/deps/libevatorrent-* \
-       target/release/.fingerprint/evatorrent-*
+       target/release/.fingerprint/evatorrent-* \
+       target/release/build/evatorrent
 
 # Copy actual source code and build release binary
 COPY src/ ./src/
 COPY static/ ./static/
 COPY tests/ ./tests/
-RUN cargo build --release --bin evatorrent
+# Belt and braces against the stub leak. It recurred on 2026-12-06 because newer
+# Cargo moved fingerprints to target/release/build/<pkg>/<hash>/ (now also
+# deleted above), so the old cleanup missed them. Force every real source to
+# be newer than any stub artifact, then refuse to produce an image whose binary is stub-sized.
+RUN find src tests -name '*.rs' -exec touch {} + \
+    && cargo build --release --bin evatorrent \
+    && size=$(stat -c %s target/release/evatorrent) \
+    && echo "evatorrent binary: ${size} bytes" \
+    && if [ "$size" -lt 1048576 ]; then echo "ERROR: stub binary leaked into build (${size} bytes)" >&2; exit 1; fi \
+    && ./target/release/evatorrent --version
 
 # Stage 2: Minimal runtime image (~25 MB overhead vs ~350 MB Python image)
 FROM debian:bookworm-slim
