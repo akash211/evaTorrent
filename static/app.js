@@ -72,6 +72,7 @@ async function checkAuth() {
       viewLogin.classList.add('hidden');
       userGroup.classList.remove('hidden');
       userDisplay.textContent = data.user_email;
+      document.querySelector('.btn-tokens')?.classList.toggle('hidden', !data.is_admin);
       connectWebSocket();
       loadRecentSearches();
       loadSpeedProfiles();

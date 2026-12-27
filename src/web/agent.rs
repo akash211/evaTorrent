@@ -5,7 +5,7 @@
 //! can call the `/api/agent/*` endpoints and nothing else: it cannot delete
 //! torrents or files, change settings, or manage tokens.
 //!
-//! Token management (`/api/tokens`) needs a signed-in browser session.
+//! Token management (`/api/tokens`) needs the admin's signed-in browser session.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -415,11 +415,11 @@ async fn agent_torrent(
 }
 
 // -----------------------------------------------------------------------------
-// Token management (browser session only)
+// Token management (browser session of the admin only)
 // -----------------------------------------------------------------------------
 
 async fn list_tokens(State(state): State<AppState>, headers: HeaderMap) -> ApiResult {
-    let _ = state.require_user(&headers, None)?;
+    let _ = state.require_admin(&headers)?;
     Ok(Json(json!({
         "tokens": state.database.list_api_tokens(),
         "download_dir": state.engine_manager.download_dir.display().to_string(),
@@ -436,7 +436,7 @@ async fn create_token(
     headers: HeaderMap,
     Json(req): Json<CreateTokenRequest>,
 ) -> ApiResult {
-    let user = state.require_user(&headers, None)?;
+    let user = state.require_admin(&headers)?;
     let name: String = req.name.trim().chars().take(60).collect();
     if name.is_empty() {
         return Err(api_err(
@@ -468,7 +468,7 @@ async fn revoke_token(
     headers: HeaderMap,
     AxumPath(id): AxumPath<i64>,
 ) -> ApiResult {
-    let user = state.require_user(&headers, None)?;
+    let user = state.require_admin(&headers)?;
     if !state.database.revoke_api_token(id) {
         return Err(api_err(
             StatusCode::NOT_FOUND,

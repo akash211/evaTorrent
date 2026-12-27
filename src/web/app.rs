@@ -167,6 +167,22 @@ impl AppState {
         })
     }
 
+    /// The signed-in admin; everybody else in `ALLOWED_EMAILS` gets a 403.
+    pub(crate) fn require_admin(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<String, (StatusCode, Json<Value>)> {
+        let user = self.require_user(headers, None)?;
+        if self.auth_config.is_admin(&user) {
+            Ok(user)
+        } else {
+            Err(api_err(
+                StatusCode::FORBIDDEN,
+                "Only the administrator can manage API tokens.",
+            ))
+        }
+    }
+
     /// Accepts either a signed-in browser session or an API token
     /// (`Authorization: Bearer eva_...`). Returns a label for logging.
     pub(crate) fn require_agent(
@@ -446,6 +462,9 @@ async fn auth_status(State(state): State<AppState>, headers: HeaderMap) -> Json<
         "google_enabled": state.auth_config.google_client_id().is_some(),
         "google_client_id": state.auth_config.google_client_id(),
         "is_authenticated": verified_email.is_some(),
+        "is_admin": verified_email
+            .as_deref()
+            .is_some_and(|email| state.auth_config.is_admin(email)),
         "user_email": verified_email,
         "smtp_configured": state.auth_config.is_smtp_configured(),
     }))
@@ -511,7 +530,7 @@ async fn request_otp(
         ));
     }
     let email = req.email.trim().to_lowercase();
-    if Some(email.clone()) != state.auth_config.admin_email() {
+    if !state.auth_config.may_sign_in(&email) {
         return Err(api_err(
             StatusCode::FORBIDDEN,
             "Email is not authorized for this evaTorrent instance.",
@@ -547,7 +566,7 @@ async fn verify_otp(
         ));
     }
     let email = req.email.trim().to_lowercase();
-    if Some(email.clone()) != state.auth_config.admin_email() {
+    if !state.auth_config.may_sign_in(&email) {
         return Err(api_err(StatusCode::FORBIDDEN, "Email is not authorized."));
     }
     if !state.otp_manager.verify_otp(&email, &req.otp) {

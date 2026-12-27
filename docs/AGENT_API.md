@@ -4,7 +4,7 @@ Lets an AI agent, or any script, find a movie or series and download it into the
 
 ## Get a token
 
-1. Sign in to the web UI.
+1. Sign in to the web UI as the administrator (people from `ALLOWED_EMAILS` do not see the **API** button).
 2. Click **API** (key icon) in the top bar, enter a name such as `Claude agent`, and click **Create token**.
 3. Copy the token (`eva_…`). It is shown once; only a SHA-256 hash is stored.
 4. Optional: open **Instructions to paste into your agent** and copy them. They already contain your server URL and token.

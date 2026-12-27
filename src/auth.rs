@@ -2,6 +2,7 @@
 //!
 //! Provides:
 //! - First-time setup & admin email whitelisting (`config.json` + env vars)
+//! - More people who may sign in, besides the admin (`ALLOWED_EMAILS`)
 //! - 6-digit cryptographic OTP generation & verification with brute-force lockout
 //! - Outbound SMTP email delivery with fallback to server/Docker logs
 //! - Google OAuth 2.0 / Google Identity Services ID token verification
@@ -135,6 +136,25 @@ impl AuthConfig {
         self.admin_email().is_some()
     }
 
+    pub fn is_admin(&self, email: &str) -> bool {
+        self.admin_email() == Some(email.trim().to_lowercase())
+    }
+
+    /// Whether this address may sign in: the admin, or one of the addresses in
+    /// `ALLOWED_EMAILS` (separated by commas). It is checked on every request, so
+    /// somebody who is taken off the list is out after the next restart.
+    pub fn may_sign_in(&self, email: &str) -> bool {
+        let email = email.trim().to_lowercase();
+        if email.is_empty() || !self.is_setup_done() {
+            return false;
+        }
+        self.is_admin(&email)
+            || std::env::var("ALLOWED_EMAILS")
+                .unwrap_or_default()
+                .split(',')
+                .any(|allowed| allowed.trim().to_lowercase() == email)
+    }
+
     pub fn google_client_id(&self) -> Option<String> {
         if let Ok(v) = std::env::var("GOOGLE_CLIENT_ID") {
             let clean = v.trim().to_string();
@@ -248,7 +268,7 @@ impl SessionManager {
             return None;
         }
         let email = data.get("email")?.as_str()?.trim().to_lowercase();
-        if Some(email.clone()) == self.config.admin_email() {
+        if self.config.may_sign_in(&email) {
             Some(email)
         } else {
             None
@@ -495,7 +515,7 @@ impl GoogleVerifier {
             return None;
         }
         let clean_email = email.trim().to_lowercase();
-        if Some(clean_email.clone()) != self.config.admin_email() {
+        if !self.config.may_sign_in(&clean_email) {
             warn!(
                 "Google login attempt by unauthorized email: {}",
                 clean_email

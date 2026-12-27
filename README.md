@@ -55,6 +55,13 @@ evaTorrent v1.0.0 (`rust-rewrite` branch) replaces the Python `asyncio` runtime 
 
 ---
 
+## v1.3.0: More than one person
+
+- **`ALLOWED_EMAILS`**: addresses, separated by commas, that may sign in besides the administrator, with Google or with a code by email. They use the app like the administrator, except for the API tokens: only the administrator can see, create and revoke those.
+- Take an address off the list and restart: that person is signed out at once.
+
+---
+
 ## Quickstart with Cargo (Local)
 
 ```bash

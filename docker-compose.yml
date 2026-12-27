@@ -14,6 +14,8 @@ services:
       - RUST_LOG=info
       # Initial Administrator Email (or set via Web UI on first launch)
       - ADMIN_EMAIL=
+      # More people who may sign in, separated by commas (they cannot manage API tokens)
+      - ALLOWED_EMAILS=
       # Optional Google OAuth 2.0 Client ID for Google Sign-In
       - GOOGLE_CLIENT_ID=
       # Set to true when running behind HTTPS reverse proxy or domain
