@@ -67,7 +67,10 @@ Optional: `"sequential": true` downloads in order so playback can start early.
 ```
 
 ### `GET /api/agent/torrents` and `GET /api/agent/torrents/{info_hash}`
-`status`, `progress_percent`, `download_speed_bps`, `eta_seconds`, `peers_connected`, `error`.
+`status`, `progress_percent`, `download_speed_bps`, `eta_seconds`, `peers_connected`, `error`, `files_moved`.
+
+- `checking`: everything has arrived and is being read back from the disk. `completed` means that this check has passed.
+- `files_moved: true`: the download is complete, and its files are no longer in the download folder, usually because the server moved them to a library.
 
 ## Example with curl
 

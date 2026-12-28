@@ -12,7 +12,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use tracing::{error, info};
 
-use evatorrent::engine::session::TorrentSession;
+use evatorrent::engine::session::{TorrentSession, TorrentStatus};
 use evatorrent::torrent::Torrent;
 use evatorrent::web::app::run_web_server;
 
@@ -102,7 +102,11 @@ async fn main() -> anyhow::Result<()> {
             session.start();
 
             info!("Session started. Downloading pieces from swarm...");
-            while !session.piece_manager.is_complete() {
+            while session.status() != TorrentStatus::Completed {
+                if session.status() == TorrentStatus::Error {
+                    println!();
+                    anyhow::bail!("Download failed: {}", session.to_dict()["error_message"]);
+                }
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let pct = session.piece_manager.progress_percentage();
                 let dl_mb = session.download_speed() / 1024.0 / 1024.0;

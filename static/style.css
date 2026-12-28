@@ -370,7 +370,8 @@ body {
   border: 1px solid rgba(239, 68, 68, 0.3);
 }
 
-.status-badge.queued {
+.status-badge.queued,
+.status-badge.checking {
   background: rgba(129, 140, 248, 0.15);
   color: var(--accent-purple, #818cf8);
   border: 1px solid rgba(129, 140, 248, 0.3);

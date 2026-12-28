@@ -22,7 +22,7 @@ services:
       - SECURE_COOKIES=false
       # Set to true to enforce automatic HTTPS redirect for all non-local domain requests
       - ENFORCE_HTTPS=false
-      # Optional Outbound SMTP for Email OTP delivery (if empty, OTP logs to docker console)
+      # Mail server for the sign-in codes (if empty, the codes go to the docker log)
       - SMTP_HOST=
       - SMTP_PORT=587
       - SMTP_USER=
@@ -42,5 +42,8 @@ services:
       - EVA_VERIFY_ON_STARTUP=
       # Seconds between [PROGRESS] docker-log lines per torrent (0 disables)
       - EVA_PROGRESS_LOG_SECS=
+      # Folder for a note about every finished download, for a program that takes the files over
+      # (e.g. /downloads/.finished); empty = no notes
+      - EVA_FINISHED_DIR=
       # Optional keyed subtitle provider (keyless Yify first)
       - OPENSUBTITLES_API_KEY=

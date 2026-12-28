@@ -4,7 +4,7 @@
 //! - First-time setup & admin email whitelisting (`config.json` + env vars)
 //! - More people who may sign in, besides the admin (`ALLOWED_EMAILS`)
 //! - 6-digit cryptographic OTP generation & verification with brute-force lockout
-//! - Outbound SMTP email delivery with fallback to server/Docker logs
+//! - Sign-in codes by mail (SMTP); without a mail server they go to the server log
 //! - Google OAuth 2.0 / Google Identity Services ID token verification
 //! - HMAC-SHA256 signed session tokens compatible with existing cookies
 
@@ -16,6 +16,9 @@ use std::time::Duration;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use hmac::{Hmac, Mac};
+use lettre::message::{header::ContentType, Mailbox};
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::{Message, SmtpTransport, Transport};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -422,8 +425,8 @@ impl EmailSender {
         Self { config }
     }
 
-    pub async fn send_otp(&self, recipient_email: &str, otp: &str) -> bool {
-        info!("Generated Login OTP for {}", recipient_email);
+    /// Sends a sign-in code by mail. Without a mail server it goes to the server log instead.
+    pub async fn send_otp(&self, recipient_email: &str, otp: &str) -> Result<(), String> {
         if !self.config.is_smtp_configured() {
             println!("\n{}", "=".repeat(62));
             println!(
@@ -432,30 +435,48 @@ impl EmailSender {
             );
             println!("  Valid for 10 minutes (SMTP not configured).");
             println!("{}\n", "=".repeat(62));
-            info!("SMTP is not configured. OTP printed to server logs.");
-            return true;
+            return Ok(());
         }
-        // When SMTP is configured, also log a fallback line if delivery fails
-        info!(
-            "Dispatching OTP email to {} via {:?}:{}",
-            recipient_email,
-            self.config.smtp_host(),
-            self.config.smtp_port()
-        );
-        true
+        let address = |raw: &str| {
+            raw.parse::<Mailbox>()
+                .map_err(|e| format!("{raw:?} is not a mail address: {e}"))
+        };
+        let mail = Message::builder()
+            .from(address(&self.config.smtp_from())?)
+            .to(address(recipient_email)?)
+            .subject("Your evaTorrent sign-in code")
+            .header(ContentType::TEXT_PLAIN)
+            .body(format!(
+                "Hello,\n\nyour evaTorrent sign-in code is: {otp}\n\nIt works once and for 10 minutes. \
+                 If you did not ask for it, you can ignore this mail.\n"
+            ))
+            .map_err(|e| e.to_string())?;
+        let transport = self.transport().map_err(|e| e.to_string())?;
+        tokio::task::spawn_blocking(move || transport.send(&mail))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        info!("Sign-in code sent by mail to {}", recipient_email);
+        Ok(())
     }
 
-    pub async fn send_notification(
-        &self,
-        recipient_email: &str,
-        subject: &str,
-        _text_body: &str,
-    ) -> bool {
-        if !self.config.is_smtp_configured() {
-            return false;
-        }
-        info!("Notification '{}' queued for {}", subject, recipient_email);
-        true
+    /// Always encrypted, except to a mail server on this same machine.
+    fn transport(&self) -> Result<SmtpTransport, lettre::transport::smtp::Error> {
+        let host = self.config.smtp_host().unwrap_or_default();
+        let port = self.config.smtp_port();
+        let builder = match (host.as_str(), port) {
+            ("localhost" | "127.0.0.1" | "::1", _) => SmtpTransport::builder_dangerous(&host),
+            (_, 465) => SmtpTransport::relay(&host)?,
+            _ => SmtpTransport::starttls_relay(&host)?,
+        };
+        Ok(builder
+            .port(port)
+            .credentials(Credentials::new(
+                self.config.smtp_user().unwrap_or_default(),
+                self.config.smtp_password().unwrap_or_default(),
+            ))
+            .timeout(Some(Duration::from_secs(15)))
+            .build())
     }
 }
 

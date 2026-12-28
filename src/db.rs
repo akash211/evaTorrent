@@ -553,7 +553,7 @@ impl Database {
                     status, added_at, completed_at, removed_at, error_message,
                     download_dir, magnet_uri, file_selection, file_priorities
              FROM torrents_history
-             WHERE LOWER(status) IN ('downloading', 'pending', 'paused', 'queued', 'error', 'seeding')
+             WHERE LOWER(status) IN ('downloading', 'checking', 'pending', 'paused', 'queued', 'error', 'seeding')
              ORDER BY added_at ASC
              LIMIT ?1",
         ) else {

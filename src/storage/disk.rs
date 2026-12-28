@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::torrent::{FileInfo, Torrent};
 
@@ -92,12 +92,22 @@ impl DiskWriter {
         }
 
         if bytes_written != data.len() {
-            warn!(
-                "Piece {}: Expected to write {} bytes, wrote {}",
-                piece_index,
-                data.len(),
-                bytes_written
-            );
+            return Err(std::io::Error::other(format!(
+                "piece {piece_index}: wrote {bytes_written} of {} bytes",
+                data.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Waits until everything written so far is really on the disk. Some failed writes, on a
+    /// full disk for example, are only reported here.
+    pub fn sync(&self) -> std::io::Result<()> {
+        for f in &self.files {
+            let path = self.active_file_path(f);
+            if path.exists() {
+                OpenOptions::new().write(true).open(path)?.sync_all()?;
+            }
         }
         Ok(())
     }
@@ -168,9 +178,7 @@ impl DiskWriter {
                 if target_path.exists() {
                     let mut fp = File::open(&target_path)?;
                     fp.seek(SeekFrom::Start(file_seek_pos))?;
-                    let mut chunk = vec![0u8; len_to_read];
-                    let n = fp.read(&mut chunk)?;
-                    buffer.extend_from_slice(&chunk[..n]);
+                    let n = fp.take(len_to_read as u64).read_to_end(&mut buffer)?;
                     if n < len_to_read {
                         buffer.resize(buffer.len() + (len_to_read - n), 0);
                     }

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 use crate::db::now_unix_secs;
 use crate::peer::protocol::Bitfield;
@@ -49,6 +49,8 @@ struct PieceManagerState {
     rarity_computed_at: f64,
     bytes_downloaded: u64,
     bytes_uploaded: u64,
+    /// Why the last piece could not be written; `None` again after the next one that could.
+    write_error: Option<String>,
     /// New zero-overhead feature: Sequential download mode ("Stream First").
     sequential: bool,
 }
@@ -93,6 +95,7 @@ impl PieceManager {
             rarity_computed_at: 0.0,
             bytes_downloaded: 0,
             bytes_uploaded: 0,
+            write_error: None,
             sequential: false,
         };
 
@@ -155,6 +158,32 @@ impl PieceManager {
 
     pub fn bytes_uploaded(&self) -> u64 {
         self.inner.lock().unwrap().bytes_uploaded
+    }
+
+    pub fn write_error(&self) -> Option<String> {
+        self.inner.lock().unwrap().write_error.clone()
+    }
+
+    pub fn clear_write_error(&self) {
+        self.inner.lock().unwrap().write_error = None;
+    }
+
+    /// Finished files that are no longer in the download folder: moved away or deleted.
+    pub fn taken_away(&self) -> Vec<String> {
+        let st = self.inner.lock().unwrap();
+        st.finalized_files
+            .iter()
+            .filter(|path| !self.disk_writer.output_dir.join(path).exists())
+            .cloned()
+            .collect()
+    }
+
+    /// Reads every wanted piece back from the disk and compares it with its checksum. What does
+    /// not match counts as missing from now on. Returns how many pieces that are.
+    pub fn verify_on_disk(&self) -> std::io::Result<usize> {
+        self.disk_writer.sync()?;
+        self.check_existing_files(Some("full"));
+        Ok(self.inner.lock().unwrap().missing_pieces.len())
     }
 
     pub fn completed_count(&self) -> usize {
@@ -507,6 +536,20 @@ impl PieceManager {
         bf
     }
 
+    /// Back to the beginning: every wanted piece is missing.
+    fn forget_everything_locked(&self, st: &mut PieceManagerState) {
+        st.completed_pieces.clear();
+        st.ongoing_pieces.clear();
+        st.finalized_files.clear();
+        st.missing_pieces = (0..self.torrent.piece_count)
+            .filter(|i| !st.skipped_pieces.contains(i))
+            .collect();
+        for p in &mut st.pieces {
+            p.reset();
+        }
+        st.bytes_downloaded = 0;
+    }
+
     pub fn check_existing_files(&self, verify_mode: Option<&str>) -> usize {
         let mode = verify_mode
             .map(|s| s.to_string())
@@ -519,16 +562,7 @@ impl PieceManager {
                 "[VERIFY] '{}': EVA_VERIFY_ON_STARTUP=off, skipping disk verification ({} pieces marked missing)",
                 self.torrent.name, self.torrent.piece_count
             );
-            let mut st = self.inner.lock().unwrap();
-            st.completed_pieces.clear();
-            st.ongoing_pieces.clear();
-            st.missing_pieces = (0..self.torrent.piece_count)
-                .filter(|i| !st.skipped_pieces.contains(i))
-                .collect();
-            for p in &mut st.pieces {
-                p.reset();
-            }
-            st.bytes_downloaded = 0;
+            self.forget_everything_locked(&mut self.inner.lock().unwrap());
             return 0;
         }
 
@@ -541,16 +575,7 @@ impl PieceManager {
                     .exists()
         });
         if !any_file_exists {
-            let mut st = self.inner.lock().unwrap();
-            st.completed_pieces.clear();
-            st.ongoing_pieces.clear();
-            st.missing_pieces = (0..self.torrent.piece_count)
-                .filter(|i| !st.skipped_pieces.contains(i))
-                .collect();
-            for p in &mut st.pieces {
-                p.reset();
-            }
-            st.bytes_downloaded = 0;
+            self.forget_everything_locked(&mut self.inner.lock().unwrap());
             return 0;
         }
 
@@ -577,14 +602,7 @@ impl PieceManager {
         }
 
         let mut st = self.inner.lock().unwrap();
-        st.completed_pieces.clear();
-        st.ongoing_pieces.clear();
-        st.missing_pieces = (0..self.torrent.piece_count)
-            .filter(|i| !st.skipped_pieces.contains(i))
-            .collect();
-        for p in &mut st.pieces {
-            p.reset();
-        }
+        self.forget_everything_locked(&mut st);
         for &idx in &verified_indices {
             st.completed_pieces.insert(idx);
             st.missing_pieces.remove(&idx);
@@ -785,8 +803,7 @@ impl PieceManager {
     }
 
     pub fn on_block_received(&self, index: usize, begin: u32, data: &[u8]) -> bool {
-        let mut completed_data: Option<Vec<u8>> = None;
-        {
+        let piece_bytes = {
             let mut st = self.inner.lock().unwrap();
             if index >= st.pieces.len() || st.completed_pieces.contains(&index) {
                 return false;
@@ -804,56 +821,62 @@ impl PieceManager {
             }
             st.bytes_downloaded += data.len() as u64;
 
-            if st.pieces[index].is_complete() {
-                if st.pieces[index].verify_hash() {
-                    completed_data = Some(st.pieces[index].get_data().to_vec());
-                    // Release piece buffer immediately after extraction to prevent RAM growth
-                    st.pieces[index].reset();
-                    st.ongoing_pieces.remove(&index);
-                    st.missing_pieces.remove(&index);
-                    st.completed_pieces.insert(index);
-                } else {
-                    warn!("Hash mismatch on piece {}! Discarding and retrying.", index);
-                    st.pieces[index].reset();
-                    st.ongoing_pieces.remove(&index);
-                    st.missing_pieces.insert(index);
-                    return false;
-                }
+            if !st.pieces[index].is_complete() {
+                return false;
             }
-        }
+            if !st.pieces[index].verify_hash() {
+                warn!("Hash mismatch on piece {}! Discarding and retrying.", index);
+                st.pieces[index].reset();
+                st.ongoing_pieces.remove(&index);
+                st.missing_pieces.insert(index);
+                return false;
+            }
+            st.pieces[index].get_data().to_vec()
+        };
 
-        if let Some(piece_bytes) = completed_data {
-            if let Err(e) = self.disk_writer.write_piece(index, &piece_bytes) {
-                debug!("Failed writing piece {} to disk: {}", index, e);
+        // The piece stays "ongoing" until it is on the disk, so that nobody takes the
+        // download for complete before that.
+        let written = self.disk_writer.write_piece(index, &piece_bytes);
+        let is_all_done = {
+            let mut st = self.inner.lock().unwrap();
+            // Release the piece buffer to prevent RAM growth
+            st.pieces[index].reset();
+            st.ongoing_pieces.remove(&index);
+            if let Err(e) = written {
+                warn!("Piece {} could not be written: {}", index, e);
+                st.missing_pieces.insert(index);
+                st.bytes_downloaded = st.bytes_downloaded.saturating_sub(piece_bytes.len() as u64);
+                st.write_error = Some(e.to_string());
+                return false;
             }
-            let is_all_done = self.is_complete();
-            {
-                let mut st = self.inner.lock().unwrap();
-                if is_all_done {
-                    let sel = st.selected_files.clone();
-                    self.disk_writer.finalize(sel.as_ref());
-                    for f in &self.torrent.files {
-                        if sel.as_ref().map(|s| s.contains(&f.path)).unwrap_or(true) {
-                            st.finalized_files.insert(f.path.clone());
-                        }
+            st.write_error = None;
+            st.missing_pieces.remove(&index);
+            st.completed_pieces.insert(index);
+            let is_all_done = st.missing_pieces.is_empty() && st.ongoing_pieces.is_empty();
+            if is_all_done {
+                let sel = st.selected_files.clone();
+                self.disk_writer.finalize(sel.as_ref());
+                for f in &self.torrent.files {
+                    if sel.as_ref().map(|s| s.contains(&f.path)).unwrap_or(true) {
+                        st.finalized_files.insert(f.path.clone());
                     }
-                } else {
-                    self.maybe_finalize_files_locked(&mut st);
                 }
+            } else {
+                self.maybe_finalize_files_locked(&mut st);
             }
-            if self.torrent.piece_count < 2000 || index.is_multiple_of(50) || is_all_done {
-                info!(
-                    "Piece {}/{} verified & saved. Progress: {:.1}%",
-                    index,
-                    self.torrent.piece_count,
-                    self.progress_percentage()
-                );
-            }
-            if let Some(ref cb) = self.on_piece_complete {
-                cb(index);
-            }
-            return true;
+            is_all_done
+        };
+        if self.torrent.piece_count < 2000 || index.is_multiple_of(50) || is_all_done {
+            info!(
+                "Piece {}/{} verified & saved. Progress: {:.1}%",
+                index,
+                self.torrent.piece_count,
+                self.progress_percentage()
+            );
         }
-        false
+        if let Some(ref cb) = self.on_piece_complete {
+            cb(index);
+        }
+        true
     }
 }

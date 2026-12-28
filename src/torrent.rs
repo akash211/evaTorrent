@@ -1,6 +1,6 @@
 //! Torrent metainfo (`.torrent`) and Magnet link parser (BEP 0003 & BEP 0009).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -45,6 +45,21 @@ pub struct Torrent {
     pub piece_count: usize,
     pub comment: Option<String>,
     pub created_by: Option<String>,
+}
+
+/// Folders of evaTorrent itself in the download folder.
+const OWN_FOLDERS: [&str; 4] = [
+    ".finished",
+    ".torrent_cache",
+    ".tracker_cache",
+    "cached_results",
+];
+
+/// One step of a path in a torrent file. Torrents come from strangers: a name must not lead out
+/// of the download folder, so it never contains a separator and is never `.` or `..`.
+fn safe_name(raw: String) -> Option<String> {
+    let name = raw.replace(['/', '\\', '\0'], "_");
+    (!matches!(name.as_str(), "" | "." | "..")).then_some(name)
 }
 
 impl Torrent {
@@ -103,8 +118,13 @@ impl Torrent {
             .get(b"name.utf-8".as_slice())
             .or_else(|| info_dict.get(b"name".as_slice()))
             .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
+            .and_then(safe_name)
             .unwrap_or_else(|| "evaTorrent_download".to_string());
+        let name = if OWN_FOLDERS.contains(&name.to_lowercase().as_str()) {
+            format!("_{name}")
+        } else {
+            name
+        };
 
         let mut files = Vec::new();
         let (total_length, is_multi_file) =
@@ -130,18 +150,17 @@ impl Torrent {
                             TorrentError::InvalidMetainfo("File entry missing 'path'".into())
                         })?;
 
-                    let mut rel = PathBuf::from(&name);
-                    for part in path_list {
-                        if let Some(seg) = part.as_str() {
-                            // Guard against path traversal components
-                            if seg != ".." && seg != "." && !seg.is_empty() {
-                                rel.push(seg);
-                            }
-                        }
+                    let steps: Vec<String> = path_list
+                        .iter()
+                        .filter_map(|part| part.as_str().and_then(safe_name))
+                        .collect();
+                    if steps.is_empty() {
+                        return Err(TorrentError::InvalidMetainfo(
+                            "File entry without a usable name".into(),
+                        ));
                     }
-                    let rel_str = rel.to_string_lossy().replace('\\', "/");
                     files.push(FileInfo {
-                        path: rel_str,
+                        path: format!("{name}/{}", steps.join("/")),
                         length,
                         offset: current_offset,
                     });
@@ -398,6 +417,13 @@ pub fn urlencoding_encode_bytes(bytes: &[u8]) -> String {
     out
 }
 
+/// Whether these bytes are the `.torrent` file of exactly this download. The public caches are
+/// asked over connections that can be tampered with, so nothing they send is taken on trust.
+pub fn is_metainfo_of(bytes: &[u8], info_hash_hex: &str) -> bool {
+    Torrent::from_bytes(bytes.to_vec())
+        .is_ok_and(|t| t.info_hash_hex.eq_ignore_ascii_case(info_hash_hex))
+}
+
 /// Fetches `.torrent` file bytes concurrently from public torrent cache mirrors.
 pub async fn fetch_torrent_from_caches(info_hash_hex: &str, timeout_secs: f64) -> Option<Vec<u8>> {
     let clean_hash = info_hash_hex.trim().to_uppercase();
@@ -427,6 +453,7 @@ pub async fn fetch_torrent_from_caches(info_hash_hex: &str, timeout_secs: f64) -
     let mut futures = FuturesUnordered::new();
     for url in cache_urls {
         let client_clone = client.clone();
+        let wanted = clean_hash.clone();
         futures.push(async move {
             match client_clone
                 .get(&url)
@@ -436,18 +463,15 @@ pub async fn fetch_torrent_from_caches(info_hash_hex: &str, timeout_secs: f64) -
             {
                 Ok(resp) if resp.status().is_success() => {
                     if let Ok(bytes) = resp.bytes().await {
-                        if bytes.len() > 100 {
-                            if let Ok(decoded) = bdecode(&bytes) {
-                                if decoded.dict_get(b"info").is_some() {
-                                    info!(
-                                        "[CACHE SUCCESS] Found valid .torrent ({} bytes) via {}",
-                                        bytes.len(),
-                                        url
-                                    );
-                                    return Some(bytes.to_vec());
-                                }
-                            }
+                        if is_metainfo_of(&bytes, &wanted) {
+                            info!(
+                                "[CACHE SUCCESS] Found valid .torrent ({} bytes) via {}",
+                                bytes.len(),
+                                url
+                            );
+                            return Some(bytes.to_vec());
                         }
+                        debug!("[CACHE] Mirror {} sent something else", url);
                     }
                 }
                 Ok(resp) if resp.status().as_u16() == 451 => {

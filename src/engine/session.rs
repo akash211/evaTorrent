@@ -2,8 +2,8 @@
 //! downloading, stall recovery, and telemetry serialization.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,9 +15,19 @@ use tracing::{info, warn};
 use crate::db::{now_unix_secs, Database};
 use crate::engine::connection::PeerConnection;
 use crate::engine::limits::{effective_peer_settings, env_f64};
-use crate::storage::manager::PieceManager;
+use crate::storage::manager::{PieceManager, PRIO_NORMAL, PRIO_SKIP};
 use crate::torrent::Torrent;
 use crate::tracker::{Peer, TrackerManager};
+
+/// So often a download is checked on the disk before evaTorrent gives up on it.
+const MAX_FAILED_CHECKS: u32 = 3;
+
+/// The note that a finished download leaves in `EVA_FINISHED_DIR`, if that is set.
+pub fn finished_note(info_hash_hex: &str) -> Option<PathBuf> {
+    let dir = std::env::var("EVA_FINISHED_DIR").ok()?;
+    let dir = dir.trim();
+    (!dir.is_empty()).then(|| Path::new(dir).join(format!("{info_hash_hex}.json")))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -60,6 +70,10 @@ impl TorrentStatus {
     }
 }
 
+fn write_error_message(reason: &str) -> String {
+    format!("Cannot write to the download folder: {reason}")
+}
+
 struct SessionMutable {
     status: TorrentStatus,
     error_message: Option<String>,
@@ -79,9 +93,10 @@ struct SessionMutable {
     seen_peers: HashSet<String>,
     main_task: Option<JoinHandle<()>>,
     speed_task: Option<JoinHandle<()>>,
+    finish_task: Option<JoinHandle<()>>,
+    last_streamed: f64,
     external_throttle: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     on_slot_event: Option<Arc<dyn Fn() + Send + Sync>>,
-    completion_notifier: Option<Arc<dyn Fn(String, u64, u64, u64, usize) + Send + Sync>>,
 }
 
 pub struct TorrentSession {
@@ -95,7 +110,14 @@ pub struct TorrentSession {
     pub stall_timeout_seconds: f64,
     pub stall_retry_delay_seconds: f64,
     pub progress_log_seconds: f64,
+    /// A film that is watched in the browser is handed over only after this much quiet.
+    pub stream_grace_seconds: f64,
     running: AtomicBool,
+    /// True from the moment the last piece has arrived: the end is handled only once.
+    finishing: AtomicBool,
+    failed_checks: AtomicU32,
+    /// The trackers have heard of this download, so they are told when it is complete.
+    announced: AtomicBool,
     inner: Mutex<SessionMutable>,
 }
 
@@ -127,11 +149,6 @@ impl TorrentSession {
         )?;
 
         piece_manager.check_existing_files(None);
-        let initial_status = if piece_manager.is_complete() {
-            TorrentStatus::Completed
-        } else {
-            TorrentStatus::Pending
-        };
 
         let now = now_unix_secs();
         Ok(Self {
@@ -145,9 +162,13 @@ impl TorrentSession {
             stall_timeout_seconds: env_f64("EVA_STALL_TIMEOUT_SECS", 300.0),
             stall_retry_delay_seconds: env_f64("EVA_STALL_RETRY_SECS", 1800.0),
             progress_log_seconds: env_f64("EVA_PROGRESS_LOG_SECS", 300.0),
+            stream_grace_seconds: env_f64("EVA_STREAM_GRACE_SECS", 900.0),
             running: AtomicBool::new(false),
+            finishing: AtomicBool::new(false),
+            failed_checks: AtomicU32::new(0),
+            announced: AtomicBool::new(false),
             inner: Mutex::new(SessionMutable {
-                status: initial_status,
+                status: TorrentStatus::Pending,
                 error_message: None,
                 download_limit,
                 queue_position: None,
@@ -165,9 +186,10 @@ impl TorrentSession {
                 seen_peers: HashSet::new(),
                 main_task: None,
                 speed_task: None,
+                finish_task: None,
+                last_streamed: 0.0,
                 external_throttle: None,
                 on_slot_event: None,
-                completion_notifier: None,
             }),
         })
     }
@@ -178,13 +200,6 @@ impl TorrentSession {
 
     pub fn set_on_slot_event(&self, f: Arc<dyn Fn() + Send + Sync>) {
         self.inner.lock().unwrap().on_slot_event = Some(f);
-    }
-
-    pub fn set_completion_notifier(
-        &self,
-        f: Arc<dyn Fn(String, u64, u64, u64, usize) + Send + Sync>,
-    ) {
-        self.inner.lock().unwrap().completion_notifier = Some(f);
     }
 
     pub fn status(&self) -> TorrentStatus {
@@ -223,6 +238,11 @@ impl TorrentSession {
             .filter(|c| c.is_connected.load(Ordering::Relaxed))
             .count();
         (active, g.seen_peers.len())
+    }
+
+    /// Somebody is watching one of the files in the browser.
+    pub fn touch_stream(&self) {
+        self.inner.lock().unwrap().last_streamed = now_unix_secs();
     }
 
     pub fn touch_activity(&self) {
@@ -273,28 +293,44 @@ impl TorrentSession {
         self: &Arc<Self>,
         selected_paths: Option<Vec<String>>,
     ) -> Result<Value, String> {
-        let summary = self.piece_manager.set_selected_files(selected_paths)?;
-        self.persist_file_prefs(&summary);
-        if self.piece_manager.is_complete() && self.running.load(Ordering::SeqCst) {
-            let me = Arc::clone(self);
-            tokio::spawn(async move {
-                me.stop_seeding_and_complete().await;
-            });
-        }
-        Ok(summary)
+        let chosen = |path: &String| selected_paths.as_ref().is_none_or(|s| s.contains(path));
+        let priorities = self
+            .torrent
+            .files
+            .iter()
+            .map(|f| {
+                let priority = if chosen(&f.path) {
+                    PRIO_NORMAL
+                } else {
+                    PRIO_SKIP
+                };
+                (f.path.clone(), priority)
+            })
+            .collect();
+        self.set_file_priorities(priorities)
     }
 
     pub fn set_file_priorities(
         self: &Arc<Self>,
-        priorities: HashMap<String, u8>,
+        mut priorities: HashMap<String, u8>,
     ) -> Result<Value, String> {
+        // Files that were finished and then moved away stay away: a new choice of files must
+        // not download them a second time. (An empty choice means all files.)
+        let gone = self.piece_manager.taken_away();
+        if !gone.is_empty() {
+            for f in &self.torrent.files {
+                priorities.entry(f.path.clone()).or_insert(PRIO_NORMAL);
+            }
+            priorities.extend(gone.into_iter().map(|path| (path, PRIO_SKIP)));
+        }
         let summary = self.piece_manager.set_file_priorities(priorities)?;
         self.persist_file_prefs(&summary);
-        if self.piece_manager.is_complete() && self.running.load(Ordering::SeqCst) {
-            let me = Arc::clone(self);
-            tokio::spawn(async move {
-                me.stop_seeding_and_complete().await;
-            });
+        if self.piece_manager.is_complete() {
+            if self.running.load(Ordering::SeqCst) {
+                self.begin_finish();
+            }
+        } else if self.status() == TorrentStatus::Completed {
+            self.resume();
         }
         Ok(summary)
     }
@@ -331,12 +367,17 @@ impl TorrentSession {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.piece_manager.clear_write_error();
         {
             let mut g = self.inner.lock().unwrap();
+            self.cancel_finish_locked(&mut g);
             g.status = TorrentStatus::Downloading;
             g.queue_position = None;
             g.error_message = None;
             g.last_data_received_time = now_unix_secs();
+            // Peers from before a pause get a new chance; otherwise they are skipped as known.
+            g.seen_peers.clear();
+            g.peer_queue.clear();
         }
 
         let me_main = Arc::clone(self);
@@ -361,135 +402,235 @@ impl TorrentSession {
         }
     }
 
-    pub async fn pause(&self) {
-        if self.status() == TorrentStatus::Paused {
-            return;
-        }
+    /// Ends the loops of a running download and closes its connections.
+    async fn halt(&self) {
         self.running.store(false, Ordering::SeqCst);
-        let (peers, main_t, speed_t) = {
+        let (peers, tasks) = {
             let mut g = self.inner.lock().unwrap();
-            g.status = TorrentStatus::Paused;
             g.download_speed = 0.0;
             g.upload_speed = 0.0;
-            let p: Vec<Arc<PeerConnection>> = g.active_peers.values().cloned().collect();
-            g.active_peers.clear();
-            (p, g.main_task.take(), g.speed_task.take())
+            let peers: Vec<Arc<PeerConnection>> = g.active_peers.drain().map(|(_, p)| p).collect();
+            (peers, [g.main_task.take(), g.speed_task.take()])
         };
         for p in peers {
             p.stop().await;
         }
-        if let Some(t) = main_t {
+        for t in tasks.into_iter().flatten() {
             t.abort();
         }
-        if let Some(t) = speed_t {
+    }
+
+    fn cancel_finish_locked(&self, g: &mut SessionMutable) {
+        self.finishing.store(false, Ordering::SeqCst);
+        if let Some(t) = g.finish_task.take() {
             t.abort();
         }
+    }
+
+    /// The files are being deleted: nothing may be handed over any more.
+    pub(crate) fn cancel_finish(&self) {
+        self.cancel_finish_locked(&mut self.inner.lock().unwrap());
+    }
+
+    pub async fn pause(&self) {
+        {
+            let mut g = self.inner.lock().unwrap();
+            if matches!(g.status, TorrentStatus::Paused | TorrentStatus::Completed) {
+                return;
+            }
+            g.status = TorrentStatus::Paused;
+            self.cancel_finish_locked(&mut g);
+        }
+        self.halt().await;
         self.fire_slot_event();
     }
 
     pub fn resume(self: &Arc<Self>) {
+        if self.status() == TorrentStatus::Checking {
+            return;
+        }
         if self.status() == TorrentStatus::Completed {
-            let files_exist = self.torrent.files.iter().any(|f| {
-                self.download_dir.join(&f.path).exists()
-                    || self.download_dir.join(format!("{}.part", f.path)).exists()
-            });
-            if files_exist && self.piece_manager.is_complete() {
+            if self.piece_manager.is_complete() && self.has_selected_files() {
                 return;
             }
             info!(
-                "Torrent '{}' files were removed from disk. Re-downloading...",
+                "Torrent '{}': downloading what is missing on the disk",
                 self.torrent.name
             );
             self.piece_manager.check_existing_files(None);
-            self.set_status(TorrentStatus::Downloading);
         }
-        {
-            let mut g = self.inner.lock().unwrap();
-            g.error_message = None;
-            g.last_data_received_time = now_unix_secs();
-        }
+        self.failed_checks.store(0, Ordering::SeqCst);
         self.start();
     }
 
     pub async fn stop(&self, notify_slot: bool) {
-        self.running.store(false, Ordering::SeqCst);
-        let (peers, main_t, speed_t) = {
+        {
             let mut g = self.inner.lock().unwrap();
-            if self.piece_manager.is_complete() {
-                g.status = TorrentStatus::Completed;
-            } else if g.status != TorrentStatus::Error {
-                g.status = TorrentStatus::Paused;
+            if g.status != TorrentStatus::Completed {
+                if g.status != TorrentStatus::Error {
+                    g.status = TorrentStatus::Paused;
+                }
+                self.cancel_finish_locked(&mut g);
             }
-            g.download_speed = 0.0;
-            g.upload_speed = 0.0;
-            let p: Vec<Arc<PeerConnection>> = g.active_peers.values().cloned().collect();
-            g.active_peers.clear();
-            (p, g.main_task.take(), g.speed_task.take())
-        };
-        for p in peers {
-            p.stop().await;
         }
-        if let Some(t) = main_t {
-            t.abort();
-        }
-        if let Some(t) = speed_t {
-            t.abort();
-        }
+        self.halt().await;
         if notify_slot {
             self.fire_slot_event();
         }
     }
 
-    pub async fn stop_seeding_and_complete(&self) {
-        self.running.store(false, Ordering::SeqCst);
-        info!(
-            "Torrent '{}' fully downloaded. Stopping peer connections (no seeding).",
-            self.torrent.name
-        );
+    /// Gives up with a message for the user; "Resume" tries again.
+    async fn fail(&self, message: String) {
+        warn!("Torrent '{}': {}", self.torrent.name, message);
+        if let Some(ref db) = self.db {
+            db.mark_torrent_error(&self.torrent.info_hash_hex, &message);
+        }
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.status = TorrentStatus::Error;
+            g.error_message = Some(message);
+        }
+        self.stop(true).await;
+    }
 
+    /// Whether at least one of the chosen files is (still) in the download folder.
+    fn has_selected_files(&self) -> bool {
+        self.torrent.files.iter().any(|f| {
+            self.piece_manager.is_file_selected(&f.path) && self.download_dir.join(&f.path).exists()
+        })
+    }
+
+    /// The last piece has arrived. Both loops notice that; the first one starts the end.
+    fn begin_finish(self: &Arc<Self>) {
+        let mut g = self.inner.lock().unwrap();
+        if !self.finishing.swap(true, Ordering::SeqCst) {
+            g.finish_task = Some(tokio::spawn(Arc::clone(self).finish()));
+        }
+    }
+
+    /// The next step of the end. False if somebody paused or removed the download meanwhile.
+    fn advance(&self, status: TorrentStatus) -> bool {
+        let mut g = self.inner.lock().unwrap();
+        let go_on = self.finishing.load(Ordering::SeqCst);
+        if go_on {
+            g.status = status;
+        }
+        go_on
+    }
+
+    /// A download counts as finished only after all its pieces were read back from the disk and
+    /// match their checksums. What does not match is downloaded again.
+    async fn finish(self: Arc<Self>) {
+        let hash = &self.torrent.info_hash_hex;
+        let name = &self.torrent.name;
+        if !self.advance(TorrentStatus::Checking) {
+            return;
+        }
+        info!("Torrent '{}': everything has arrived, checking it", name);
+        self.halt().await;
+
+        let pm = self.piece_manager.clone();
+        let checked = tokio::task::spawn_blocking(move || pm.verify_on_disk()).await;
+        let wrong = match checked {
+            Ok(Ok(wrong)) => wrong,
+            Ok(Err(e)) => return self.fail(write_error_message(&e.to_string())).await,
+            Err(e) => return self.fail(format!("The check broke off: {e}")).await,
+        };
+        if wrong > 0 {
+            if self.failed_checks.fetch_add(1, Ordering::SeqCst) + 1 >= MAX_FAILED_CHECKS {
+                let message = format!(
+                    "{wrong} pieces are wrong on the disk, even after {MAX_FAILED_CHECKS} downloads"
+                );
+                return self.fail(message).await;
+            }
+            let message = format!("{wrong} pieces are wrong on the disk, downloading them again");
+            warn!("Torrent '{}': {}", name, message);
+            if let Some(ref db) = self.db {
+                db.log_event(hash, "RECHECK", &message);
+            }
+            if self.advance(TorrentStatus::Downloading) {
+                self.start();
+            }
+            return;
+        }
+        if !self.advance(TorrentStatus::Completed) {
+            return;
+        }
+
+        info!(
+            "Torrent '{}' fully downloaded: all {} pieces are correct on the disk (no seeding).",
+            name,
+            self.piece_manager.completed_count()
+        );
+        self.failed_checks.store(0, Ordering::SeqCst);
         let dl = self.piece_manager.bytes_downloaded();
         let ul = self.piece_manager.bytes_uploaded();
-
-        if let Some(ref db) = self.db {
-            db.mark_torrent_completed(&self.torrent.info_hash_hex, dl, ul);
-        }
-
-        let _ = self
-            .tracker_manager
-            .announce(&self.torrent.info_hash, ul, dl, 0, "completed")
-            .await;
-
-        let notifier = self.inner.lock().unwrap().completion_notifier.clone();
-        if let Some(cb) = notifier {
-            cb(
-                self.torrent.name.clone(),
-                self.torrent.total_length,
-                dl,
-                ul,
-                self.torrent.files.len(),
-            );
-        }
-
-        let (peers, main_t, speed_t) = {
-            let mut g = self.inner.lock().unwrap();
-            g.status = TorrentStatus::Completed;
-            g.download_speed = 0.0;
-            g.upload_speed = 0.0;
-            g.eta_seconds = Some(0);
-            let p: Vec<Arc<PeerConnection>> = g.active_peers.values().cloned().collect();
-            g.active_peers.clear();
-            (p, g.main_task.take(), g.speed_task.take())
-        };
-        for p in peers {
-            p.stop().await;
-        }
-        if let Some(t) = main_t {
-            t.abort();
-        }
-        if let Some(t) = speed_t {
-            t.abort();
-        }
+        self.inner.lock().unwrap().eta_seconds = Some(0);
         self.fire_slot_event();
+        if self.announced.swap(false, Ordering::SeqCst) {
+            // Trackers may take their time to answer, and nobody has to wait for that.
+            let me = Arc::clone(&self);
+            tokio::spawn(async move {
+                me.tracker_manager
+                    .announce(&me.torrent.info_hash, ul, dl, 0, "completed")
+                    .await;
+            });
+        }
+
+        let note = finished_note(hash);
+        if note.is_some() {
+            self.wait_until_nobody_watches().await;
+        }
+        if let Some(ref db) = self.db {
+            db.mark_torrent_completed(hash, dl, ul);
+        }
+        if let Some(note) = note {
+            if let Err(e) = self.write_note(&note) {
+                warn!("Torrent '{}': no note at {}: {}", name, note.display(), e);
+            }
+        }
+    }
+
+    async fn wait_until_nobody_watches(&self) {
+        loop {
+            let last = self.inner.lock().unwrap().last_streamed;
+            let left = self.stream_grace_seconds - (now_unix_secs() - last);
+            if left <= 0.0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs_f64(left)).await;
+        }
+    }
+
+    /// Tells other programs that this download is complete and checked, and theirs to take.
+    fn write_note(&self, path: &Path) -> std::io::Result<()> {
+        // All files in the order of the torrent, so that the reader can check the pieces itself.
+        let files: Vec<Value> = self
+            .torrent
+            .files
+            .iter()
+            .map(|f| {
+                json!({
+                    "path": f.path,
+                    "length": f.length,
+                    "wanted": self.piece_manager.is_file_selected(&f.path),
+                })
+            })
+            .collect();
+        let note = json!({
+            "info_hash": self.torrent.info_hash_hex,
+            "name": self.torrent.name,
+            "download_dir": self.download_dir.to_string_lossy(),
+            "files": files,
+            "finished_at": now_unix_secs() as u64,
+        });
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // Written under another name first, so that nobody ever reads half a note.
+        let draft = path.with_extension("tmp");
+        std::fs::write(&draft, note.to_string())?;
+        std::fs::rename(&draft, path)
     }
 
     async fn main_loop(self: Arc<Self>) {
@@ -498,7 +639,7 @@ impl TorrentSession {
 
         while self.running.load(Ordering::SeqCst) {
             if self.piece_manager.is_complete() {
-                self.stop_seeding_and_complete().await;
+                self.begin_finish();
                 break;
             }
 
@@ -528,6 +669,7 @@ impl TorrentSession {
                     .announce(&self.torrent.info_hash, ul, dl, left, event)
                     .await;
                 last_announce = now;
+                self.announced.store(true, Ordering::SeqCst);
 
                 let mut g = self.inner.lock().unwrap();
                 if !resp.peers.is_empty() {
@@ -614,19 +756,11 @@ impl TorrentSession {
     async fn handle_stall(&self) -> bool {
         let idle_mins = (self.stall_timeout_seconds / 60.0) as u64;
         if self.stall_retry_delay_seconds <= 0.0 {
-            let msg = format!(
+            self.fail(format!(
                 "Download stalled: no data received for {} minutes",
                 idle_mins
-            );
-            {
-                let mut g = self.inner.lock().unwrap();
-                g.status = TorrentStatus::Error;
-                g.error_message = Some(msg.clone());
-            }
-            if let Some(ref db) = self.db {
-                db.mark_torrent_error(&self.torrent.info_hash_hex, &msg);
-            }
-            self.stop(true).await;
+            ))
+            .await;
             return false;
         }
 
@@ -661,6 +795,8 @@ impl TorrentSession {
             waited += step;
         }
         self.touch_activity();
+        // All known peers are tried again; before, only peers never seen before were.
+        self.inner.lock().unwrap().seen_peers.clear();
         true
     }
 
@@ -671,7 +807,11 @@ impl TorrentSession {
             tick += 1;
 
             if self.piece_manager.is_complete() {
-                self.stop_seeding_and_complete().await;
+                self.begin_finish();
+                break;
+            }
+            if let Some(reason) = self.piece_manager.write_error() {
+                self.fail(write_error_message(&reason)).await;
                 break;
             }
 
@@ -783,6 +923,7 @@ impl TorrentSession {
             "name": self.torrent.name,
             "status": g.status.as_str(),
             "error_message": g.error_message,
+            "files_moved": g.status == TorrentStatus::Completed && !self.has_selected_files(),
             "total_size": self.torrent.total_length,
             "downloaded": self.piece_manager.bytes_downloaded(),
             "uploaded": self.piece_manager.bytes_uploaded(),

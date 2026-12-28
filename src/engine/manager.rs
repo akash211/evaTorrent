@@ -16,12 +16,12 @@ use crate::engine::limits::{effective_peer_settings, env_usize, large_torrent_by
 use crate::engine::monitor::{
     check_previous_shutdown, get_system_health, log_cgroup_boot_line, mark_clean_shutdown,
 };
-use crate::engine::session::{TorrentSession, TorrentStatus};
+use crate::engine::session::{finished_note, TorrentSession, TorrentStatus};
 use crate::engine::speed::{
     default_profiles, load_speed_config, match_schedule, profile_limit, validate_profiles,
     validate_schedule, ScheduleEntry, SpeedProfile,
 };
-use crate::torrent::{fetch_torrent_from_caches, Magnet, Torrent};
+use crate::torrent::{fetch_torrent_from_caches, is_metainfo_of, Magnet, Torrent};
 use crate::tracker::fallbacks::{ensure_fresh_trackers, read_cached};
 
 struct EngineState {
@@ -133,6 +133,19 @@ impl EngineManager {
         dir.join(format!("{}.torrent", info_hash_hex.to_lowercase()))
     }
 
+    /// The `.torrent` file of this download: from the cache folder, else from the internet.
+    async fn metainfo(&self, info_hash_hex: &str) -> Option<Vec<u8>> {
+        let cache_file = self.cache_path(info_hash_hex);
+        if let Ok(bytes) = std::fs::read(&cache_file) {
+            if is_metainfo_of(&bytes, info_hash_hex) {
+                return Some(bytes);
+            }
+        }
+        let bytes = fetch_torrent_from_caches(info_hash_hex, 8.0).await?;
+        let _ = std::fs::write(&cache_file, &bytes);
+        Some(bytes)
+    }
+
     fn ensure_torrent_cached(&self, info_hash_hex: &str, raw_data: &[u8]) {
         let p = self.cache_path(info_hash_hex);
         if !p.exists() {
@@ -214,16 +227,12 @@ impl EngineManager {
             );
         }
 
+        // If all files are there already, the session checks them and marks itself completed.
+        let complete = session.piece_manager.is_complete();
         self.start_or_queue(&session, "added");
 
         if let Some(ref db) = self.db {
-            if session.piece_manager.is_complete() {
-                db.mark_torrent_completed(
-                    &key,
-                    session.piece_manager.bytes_downloaded(),
-                    session.piece_manager.bytes_uploaded(),
-                );
-            } else {
+            if !complete {
                 db.update_torrent_progress(
                     &key,
                     session.piece_manager.bytes_downloaded(),
@@ -265,21 +274,7 @@ impl EngineManager {
             return Ok(existing);
         }
 
-        let cache_file = self.cache_path(&key);
-        let mut raw_bytes = if cache_file.exists() {
-            std::fs::read(&cache_file).ok()
-        } else {
-            None
-        };
-
-        if raw_bytes.is_none() {
-            raw_bytes = fetch_torrent_from_caches(&key, 8.0).await;
-            if let Some(ref bytes) = raw_bytes {
-                let _ = std::fs::write(&cache_file, bytes);
-            }
-        }
-
-        let Some(raw) = raw_bytes else {
+        let Some(raw) = self.metainfo(&key).await else {
             let name_hint = magnet
                 .name
                 .as_ref()
@@ -468,6 +463,9 @@ impl EngineManager {
 
     pub async fn pause_torrent(&self, info_hash_hex: &str) -> bool {
         if let Some(session) = self.get_session(info_hash_hex) {
+            if session.status() == TorrentStatus::Completed {
+                return true; // nothing to pause
+            }
             session.pause().await;
             if let Some(ref db) = self.db {
                 db.update_torrent_progress(
@@ -497,7 +495,10 @@ impl EngineManager {
             }
             return true;
         }
-        if session.status() == TorrentStatus::Completed {
+        if matches!(
+            session.status(),
+            TorrentStatus::Completed | TorrentStatus::Checking
+        ) {
             session.resume();
             return true;
         }
@@ -559,20 +560,7 @@ impl EngineManager {
         if let Some(existing) = self.get_session(&key) {
             return Some(existing);
         }
-        let cache_file = self.cache_path(&key);
-        let mut raw_bytes = if cache_file.exists() {
-            std::fs::read(&cache_file).ok()
-        } else {
-            None
-        };
-        if raw_bytes.is_none() && row.magnet_uri.is_some() {
-            raw_bytes = fetch_torrent_from_caches(&key, 8.0).await;
-            if let Some(ref b) = raw_bytes {
-                let _ = std::fs::write(&cache_file, b);
-            }
-        }
-        let raw = raw_bytes?;
-        let torrent = Torrent::from_bytes(raw).ok()?;
+        let torrent = Torrent::from_bytes(self.metainfo(&key).await?).ok()?;
 
         let mut dest_dir = self.download_dir.clone();
         if let Some(ref rec) = row.download_dir {
@@ -621,13 +609,8 @@ impl EngineManager {
         }
 
         if session.piece_manager.is_complete() {
-            if let Some(ref db) = self.db {
-                db.mark_torrent_completed(
-                    &key,
-                    session.piece_manager.bytes_downloaded(),
-                    session.piece_manager.bytes_uploaded(),
-                );
-            }
+            // Stopped just before the end: the session checks the files and finishes.
+            session.start();
             return Some(session);
         }
 
@@ -812,6 +795,12 @@ impl EngineManager {
 
         if let Some(session) = removed_session {
             session.stop(false).await;
+            if delete_files {
+                session.cancel_finish();
+                if let Some(note) = finished_note(&key) {
+                    let _ = std::fs::remove_file(note);
+                }
+            }
             if let Some(ref db) = self.db {
                 db.mark_torrent_removed(
                     &key,
@@ -893,8 +882,21 @@ impl EngineManager {
         count
     }
 
+    /// Finished downloads are left alone: their files may have been moved to a library, and
+    /// resuming one without files means downloading it again.
     pub fn resume_all(&self) -> usize {
-        let keys: Vec<String> = self.inner.lock().unwrap().session_order.clone();
+        let keys: Vec<String> = {
+            let g = self.inner.lock().unwrap();
+            g.session_order
+                .iter()
+                .filter(|k| {
+                    g.sessions
+                        .get(*k)
+                        .is_some_and(|s| s.status() != TorrentStatus::Completed)
+                })
+                .cloned()
+                .collect()
+        };
         let mut count = 0;
         for k in keys {
             if self.resume_torrent(&k) {
@@ -938,7 +940,7 @@ impl EngineManager {
                         continue;
                     }
                 }
-                let st_str = if sess.piece_manager.is_complete() {
+                let st_str = if sess.status() == TorrentStatus::Completed {
                     "completed"
                 } else {
                     "paused"

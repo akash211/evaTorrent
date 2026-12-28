@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::auth::{AuthConfig, EmailSender, GoogleVerifier, OTPManager, SessionManager};
 use crate::db::{now_unix_secs, Database};
@@ -38,7 +38,7 @@ use crate::metadata::{keys_configured, lookup_media};
 use crate::search::cache::SearchCacheManager;
 use crate::search::service::SearchService;
 use crate::subtitles::service::{clean_video_title, SubtitleService};
-use crate::torrent::fetch_torrent_from_caches;
+use crate::torrent::{fetch_torrent_from_caches, is_metainfo_of};
 use crate::web::ws::WebSocketManager;
 use crate::VERSION;
 
@@ -540,11 +540,22 @@ async fn request_otp(
     let Some(otp) = otp_opt.filter(|_| ok) else {
         return Err(api_err(StatusCode::TOO_MANY_REQUESTS, msg));
     };
-    state.email_sender.send_otp(&email, &otp).await;
+    if let Err(reason) = state.email_sender.send_otp(&email, &otp).await {
+        warn!("The sign-in code for {} was not sent: {}", email, reason);
+        return Err(api_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The code could not be sent by mail. Try again in a minute, or sign in another way.",
+        ));
+    }
+    let by_mail = state.auth_config.is_smtp_configured();
     Ok(Json(json!({
         "success": true,
-        "message": "Verification code dispatched! Check your email (or server logs).",
-        "smtp_configured": state.auth_config.is_smtp_configured(),
+        "message": if by_mail {
+            "Code sent. Check your email."
+        } else {
+            "No mail server is set up: the code is in the server log."
+        },
+        "smtp_configured": by_mail,
     })))
 }
 
@@ -919,11 +930,9 @@ async fn download_torrent_file(
     let _ = std::fs::create_dir_all(&cache_dir);
     let torrent_file = cache_dir.join(format!("{}.torrent", clean_hash));
 
-    let mut raw_bytes = if torrent_file.exists() {
-        std::fs::read(&torrent_file).ok()
-    } else {
-        None
-    };
+    let mut raw_bytes = std::fs::read(&torrent_file)
+        .ok()
+        .filter(|b| is_metainfo_of(b, &clean_hash));
 
     if raw_bytes.is_none() {
         raw_bytes = fetch_torrent_from_caches(&clean_hash, 8.0).await;
@@ -1234,6 +1243,7 @@ async fn stream_torrent_file(
         return Err(api_err(StatusCode::NOT_FOUND, "File index not found"));
     };
 
+    session.touch_stream();
     let total_len = file_info.length;
     let ext = std::path::Path::new(&file_info.path)
         .extension()

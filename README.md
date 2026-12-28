@@ -62,6 +62,17 @@ evaTorrent v1.0.0 (`rust-rewrite` branch) replaces the Python `asyncio` runtime 
 
 ---
 
+## v1.4.0: Finished means checked
+
+- **Checked on the disk**: when the last piece has arrived, the whole download is read back from the disk and compared with the checksums of the torrent. A piece that does not match is downloaded again; only then is the download `completed`. Until now a piece counted as soon as it had arrived, even if it could not be written, for example on a full disk.
+- **A full disk** stops a download with a message instead of losing data. Make space and press Resume.
+- **`EVA_FINISHED_DIR`**: a folder where every finished download leaves a note, `<info hash>.json`, with its name and files, so that another program can take the files over and move them to a library. Take the note away together with the files. evaTorrent then shows the download as *moved*, "Resume All" does not download it again, and a film that somebody is watching in the browser is handed over only when nobody has watched it for 15 minutes (`EVA_STREAM_GRACE_SECS`).
+- **Sign-in codes by email really arrive** when `SMTP_*` is set. Since v1.0.0 the page said "check your email", but nothing was sent.
+- **A stalled download tries its peers again.** Before, only peers it had never seen got a chance, so many downloads never recovered.
+- **Security**: the names in a torrent can no longer lead out of the download folder, and a public torrent cache can no longer hand out a different torrent than the one you chose.
+
+---
+
 ## Quickstart with Cargo (Local)
 
 ```bash

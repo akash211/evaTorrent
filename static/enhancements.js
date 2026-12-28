@@ -47,6 +47,8 @@
       ? '<span class="cat-tag" title="Waiting for a download slot">#' + t.queue_position + ' in queue</span>' : '';
     var saved = (t.source === 'db')
       ? '<span class="cat-tag" title="Restored from database after restart — press Resume to reactivate">💾 saved</span>' : '';
+    var moved = t.files_moved
+      ? '<span class="cat-tag" title="The files are no longer in the download folder: moved to a library, or deleted">📦 moved</span>' : '';
     var seq = t.sequential ? '<span class="cat-tag" title="Sequential stream-first order">▶ seq</span>' : '';
     var limit = t.download_limit ? '<div class="meta-item purple-text">Limit: <strong>' + evaFmtS(t.download_limit) + '</strong></div>' : '';
     var errOrSpeed = (t.status === 'error' && t.error_message)
@@ -54,14 +56,18 @@
       : '<div class="meta-item">DL: <strong class="cyan-text">' + evaFmtS(t.download_speed) + '</strong></div>'
         + '<div class="meta-item">UL: <strong class="purple-text">' + evaFmtS(t.upload_speed) + '</strong></div>'
         + '<div class="meta-item">ETA: <strong>' + evaFmtD(t.eta) + '</strong></div>';
-    var actionBtn = t.status === 'downloading'
+    // A finished download has nothing to resume. "Resume" would download it again once its files
+    // are in the library, so that is a button of its own.
+    var actionBtn = t.status === 'completed'
+      ? (t.files_moved ? '<button class="card-btn" title="Download again" onclick="downloadAgain(\'' + t.info_hash + '\')">↻</button>' : '')
+      : (t.status === 'downloading' || t.status === 'checking')
       ? '<button class="card-btn" title="Pause" onclick="pauseTorrent(\'' + t.info_hash + '\')">'
         + '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"></rect><rect x="14" y="4" width="4" height="16"></rect></svg></button>'
       : '<button class="card-btn" title="Resume / Retry" onclick="resumeTorrent(\'' + t.info_hash + '\')">'
         + '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 3 19 12 5 21 5 3"></polygon></svg></button>';
     return ''
       + '<div class="card-header"><div class="card-title-group">'
-      + '<span class="status-badge ' + t.status + '">' + t.status + '</span>' + queued + saved + seq
+      + '<span class="status-badge ' + t.status + '">' + t.status + '</span>' + queued + saved + moved + seq
       + '<div class="card-title" title="' + evaEsc(t.name) + '">' + evaEsc(t.name) + '</div>'
       + '</div><div class="card-actions" onclick="event.stopPropagation()">'
       + '<button class="card-btn" title="Sequential stream-first mode" onclick="toggleSequential(\'' + t.info_hash + '\')">▶≡</button>'
@@ -329,6 +335,10 @@
     window.closeSpeedModal();
   };
 
+  window.downloadAgain = function (hash) {
+    if (confirm('These files are no longer in the download folder. Download them again?')) resumeTorrent(hash);
+  };
+
   // ---------- 5. Sequential + streaming ----------
   window.toggleSequential = async function (hash) {
     var t = (typeof torrents !== 'undefined' ? torrents : []).find(function (x) { return x.info_hash === hash; });
@@ -366,6 +376,8 @@
     var list = evaEl('files-list');
     if (!list || typeof selectedTorrentHash === 'undefined' || !selectedTorrentHash) return;
     var hash = selectedTorrentHash;
+    var t = (typeof torrents !== 'undefined' ? torrents : []).find(function (x) { return x.info_hash === hash; });
+    if (t && t.files_moved) return; // nothing left here to play or save
     Array.prototype.forEach.call(list.querySelectorAll('.file-row'), function (row, i) {
       if (row.querySelector('[data-eva-stream]')) return;
       var btns = document.createElement('span');

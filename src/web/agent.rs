@@ -379,6 +379,7 @@ fn slim_status(t: &Value) -> Value {
         "eta_seconds": t.get("eta"),
         "peers_connected": t.get("peers_connected"),
         "error": t.get("error_message"),
+        "files_moved": t.get("files_moved").and_then(|v| v.as_bool()).unwrap_or(false),
     })
 }
 
