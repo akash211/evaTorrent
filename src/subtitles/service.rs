@@ -64,7 +64,8 @@ pub fn clean_video_title(filename: &str) -> (String, Option<i64>, Option<u32>, O
         season = m[1].parse::<u32>().ok();
         episode = m[2].parse::<u32>().ok();
     }
-    let year = re_year.captures(raw).and_then(|m| m[1].parse::<i64>().ok());
+    // "Blade Runner 2049 (2017)": the year of the film is the last one.
+    let year = re_year.find_iter(raw).last().map(|m| m.as_str());
 
     let stem = re_brackets.replace_all(raw, " ");
     // Strip trailing "- GROUP" scene suffix (but never a trailing S01E01 or year).
@@ -85,7 +86,10 @@ pub fn clean_video_title(filename: &str) -> (String, Option<i64>, Option<u32>, O
     };
     let text = re_sep.replace_all(&stem_owned, " ");
     let text = re_se.replace_all(&text, " ");
-    let text = re_year.replace_all(&text, " ");
+    let mut text = text.to_string();
+    if let Some(at) = year.and_then(|year| text.rfind(year)) {
+        text.replace_range(at..at + 4, " ");
+    }
     let text = re_tags.replace_all(&text, " ");
     let clean = re_ws
         .replace_all(&text, " ")
@@ -98,7 +102,7 @@ pub fn clean_video_title(filename: &str) -> (String, Option<i64>, Option<u32>, O
         } else {
             clean
         },
-        year,
+        year.and_then(|year| year.parse().ok()),
         season,
         episode,
     )
@@ -381,8 +385,10 @@ impl SubtitleService {
             .unwrap_or_default()
             .trim()
             .is_empty();
-        if oscom_keyed && results.len() < limit {
-            results.extend(search_opensubtitles_com(&client, q, wanted.episode, limit).await);
+        if oscom_keyed {
+            for numbers in wanted.questions() {
+                results.extend(search_opensubtitles_com(&client, q, &numbers).await);
+            }
         }
         if results.len() < limit {
             results.extend(search_opensubtitles_org(&client, &wanted.to_string(), limit).await);
@@ -483,6 +489,7 @@ impl SubtitleService {
 pub struct Wanted {
     pub title: String,
     pub episode: Option<(u32, u32)>,
+    year: Option<u32>,
     words: HashSet<String>,
 }
 
@@ -496,10 +503,11 @@ fn words(text: &str) -> HashSet<String> {
 }
 
 impl Wanted {
-    fn new(title: &str, episode: Option<(u32, u32)>, all_we_know: &str) -> Self {
+    fn new(title: &str, episode: Option<(u32, u32)>, year: Option<u32>, all_we_know: &str) -> Self {
         let mut wanted = Self {
-            title: title.to_string(),
+            title: title.trim().to_string(),
             episode,
+            year,
             words: words(all_we_know),
         };
         wanted.words.extend(words(&wanted.to_string()));
@@ -510,9 +518,10 @@ impl Wanted {
     pub fn from_video(path: &str) -> Self {
         let steps: Vec<&str> = path.split('/').collect();
         let name = steps[steps.len() - 1];
-        let (title, _, season, episode) = clean_video_title(name);
+        let (title, year, season, episode) = clean_video_title(name);
         let (Some(season), Some(episode)) = (season, episode) else {
-            return Self::new(&title, None, name);
+            let year = year.and_then(|year| year.try_into().ok());
+            return Self::new(&title, None, year, name);
         };
         // The show is the folder above "Season 03", else what the file name has before the number.
         let show = match steps[..] {
@@ -523,18 +532,33 @@ impl Wanted {
             "" => title,
             _ => clean_video_title(&format!("{show}.x")).0,
         };
-        Self::new(&show, Some((season, episode)), name)
+        Self::new(&show, Some((season, episode)), None, name)
     }
 
-    /// Words that somebody typed, for example "the bear s03e04".
+    /// Words that somebody typed, for example "the bear s03e04" or "crash 1996".
     pub fn from_text(text: &str) -> Self {
-        let text = text.trim();
-        let Some(mark) = episode_mark().captures(text) else {
-            return Self::new(text, None, "");
-        };
-        let number = |i: usize| mark[i].parse().unwrap_or(0);
-        let show = text.replace(&mark[0], " ");
-        Self::new(show.trim(), Some((number(1), number(2))), "")
+        let number = |digits: &str| digits.parse::<u32>().unwrap_or(0);
+        if let Some(mark) = episode_mark().captures(text) {
+            let episode = (number(&mark[1]), number(&mark[2]));
+            return Self::new(&text.replace(&mark[0], " "), Some(episode), None, text);
+        }
+        let year = Regex::new(r"^\s*(\S.*?)[\s(]+((?:19|20)\d\d)[\s)]*$").unwrap();
+        match year.captures(text) {
+            Some(found) => Self::new(&found[1], None, Some(number(&found[2])), text),
+            None => Self::new(text, None, None, text),
+        }
+    }
+
+    /// What to ask OpenSubtitles.com besides the title: an episode by its numbers, a film with its
+    /// year and, because that can be wrong, without it.
+    fn questions(&self) -> Vec<Vec<(&'static str, u32)>> {
+        match (self.episode, self.year) {
+            (Some((season, episode)), _) => {
+                vec![vec![("season_number", season), ("episode_number", episode)]]
+            }
+            (None, Some(year)) => vec![vec![("year", year)], vec![]],
+            (None, None) => vec![vec![]],
+        }
     }
 
     /// How much of a result's title is known about the video, from 0 to 1.
@@ -607,6 +631,51 @@ mod tests {
     }
 
     #[test]
+    fn a_film_is_asked_for_with_its_year() {
+        let video = |path: &str| Wanted::from_video(path).questions();
+        // Of the 50 most downloaded for "crash", the first of 1996 is number 42. The year can be
+        // wrong, so the site is asked without it, too.
+        assert_eq!(
+            video("movies_shows/Crash (1996).mkv"),
+            [vec![("year", 1996)], vec![]]
+        );
+        assert_eq!(
+            video("downloads/Big Buck Bunny.mp4"),
+            [Vec::<(&str, u32)>::new()]
+        );
+        // A title can have a year in it. The one of the film is the last one.
+        for (path, title, year) in [
+            (
+                "movies_shows/Blade Runner 2049 (2017).mkv",
+                "Blade Runner 2049",
+                2017,
+            ),
+            ("downloads/1917.2019.1080p.BluRay.mkv", "1917", 2019),
+        ] {
+            assert_eq!(wanted(path), (title.to_string(), None));
+            assert_eq!(video(path)[0], [("year", year)]);
+        }
+        // The year of an episode is that of its show or of its season: it does not help.
+        assert_eq!(
+            video("movies_shows/The Twilight Zone (1959)/Season 03/The Twilight Zone To Serve Man S03E24 (1959).mkv"),
+            [vec![("season_number", 3), ("episode_number", 24)]]
+        );
+        let typed = |text: &str| {
+            let wanted = Wanted::from_text(text);
+            (wanted.title.clone(), wanted.questions())
+        };
+        for text in ["crash 1996", " crash (1996) "] {
+            let with_year = vec![vec![("year", 1996)], vec![]];
+            assert_eq!(typed(text), ("crash".to_string(), with_year), "{text}");
+        }
+        assert_eq!(typed("1917"), ("1917".to_string(), vec![vec![]]));
+        assert_eq!(
+            typed("Mr. Nobody"),
+            ("Mr. Nobody".to_string(), vec![vec![]])
+        );
+    }
+
+    #[test]
     fn the_right_film_comes_first() {
         let first = |video: &str, titles: &[&str]| {
             let w = Wanted::from_video(video);
@@ -624,6 +693,10 @@ mod tests {
                 ],
             ),
             "DC League of Super-Pets (2022)"
+        );
+        assert_eq!(
+            Wanted::from_text("blade runner 2049").match_of("Blade Runner 2049 (2017)"),
+            0.75
         );
         assert_eq!(
             first(

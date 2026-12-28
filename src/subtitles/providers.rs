@@ -351,7 +351,7 @@ fn from_opensubtitles_com(item: &serde_json::Value) -> SubtitleResult {
 
 /// What to ask OpenSubtitles.com for a film or an episode. Sorted and in small letters, because
 /// the site answers everything else with a detour.
-fn opensubtitles_com_search(query: &str, episode: Option<(u32, u32)>) -> Vec<(&str, String)> {
+fn opensubtitles_com_search<'a>(query: &str, numbers: &[(&'a str, u32)]) -> Vec<(&'a str, String)> {
     let mut wanted = vec![
         ("foreign_parts_only", "exclude".to_string()),
         ("languages", "en".to_string()),
@@ -359,10 +359,7 @@ fn opensubtitles_com_search(query: &str, episode: Option<(u32, u32)>) -> Vec<(&s
         ("order_direction", "desc".to_string()),
         ("query", query.to_lowercase()),
     ];
-    if let Some((season, episode)) = episode {
-        wanted.push(("episode_number", episode.to_string()));
-        wanted.push(("season_number", season.to_string()));
-    }
+    wanted.extend(numbers.iter().map(|(name, n)| (*name, n.to_string())));
     wanted.sort();
     wanted
 }
@@ -383,12 +380,12 @@ fn opensubtitles_com_key() -> String {
     key.trim().to_string()
 }
 
-/// Search with the key of OpenSubtitles.com; without one this site is left out.
+/// Search with the key of OpenSubtitles.com; without one this site is left out. `numbers` are the
+/// year of a film, or the season and episode.
 pub async fn search_opensubtitles_com(
     client: &reqwest::Client,
     query: &str,
-    episode: Option<(u32, u32)>,
-    limit: usize,
+    numbers: &[(&str, u32)],
 ) -> Vec<SubtitleResult> {
     let api_key = opensubtitles_com_key();
     if api_key.is_empty() {
@@ -396,17 +393,13 @@ pub async fn search_opensubtitles_com(
     }
     let request = client
         .get("https://api.opensubtitles.com/api/v1/subtitles")
-        .query(&opensubtitles_com_search(query, episode));
+        .query(&opensubtitles_com_search(query, numbers));
     let Ok(answer) = opensubtitles_com(request, &api_key).send().await else {
         return Vec::new();
     };
     let answer: serde_json::Value = answer.json().await.unwrap_or_default();
     let found = answer["data"].as_array().cloned().unwrap_or_default();
-    found
-        .iter()
-        .take(limit)
-        .map(from_opensubtitles_com)
-        .collect()
+    found.iter().map(from_opensubtitles_com).collect()
 }
 
 /// Where a result can be fetched. OpenSubtitles.com makes a link for every single download, and
@@ -477,7 +470,7 @@ mod tests {
     fn the_search_leaves_out_subtitles_for_a_few_foreign_lines_only() {
         // Such a file has three lines for a whole film, and it is often the most downloaded one.
         assert_eq!(
-            opensubtitles_com_search("The Bear", Some((3, 4))),
+            opensubtitles_com_search("The Bear", &[("season_number", 3), ("episode_number", 4)]),
             [
                 // Sorted and in small letters: anything else is answered with a detour.
                 ("episode_number", "4".to_string()),
@@ -489,8 +482,6 @@ mod tests {
                 ("season_number", "3".to_string()),
             ]
         );
-        let film = opensubtitles_com_search("Khufiya", None);
-        assert!(!film.iter().any(|(name, _)| name.ends_with("_number")));
     }
 
     #[test]
