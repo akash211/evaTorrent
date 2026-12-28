@@ -80,6 +80,7 @@ evaTorrent v1.0.0 (`rust-rewrite` branch) replaces the Python `asyncio` runtime 
 - A subtitle is saved as `Film.en.srt`, so that players know the language. A second one becomes `Film.en.2.srt`; nothing is replaced.
 - **v1.5.1**: an episode is searched by its show, season and number, the best match comes first, and every result says which film or episode it is for.
 - **v1.5.2**: results of OpenSubtitles.com can be saved again; the app had asked for them at an address that the site does not have. Subtitles for only the few foreign lines of a film are left out. This site needs a free key in **`OPENSUBTITLES_API_KEY`**.
+- **v1.5.3**: the list of subtitles fits on a phone. Its download button was outside the screen, where nobody could reach it.
 
 ---
 

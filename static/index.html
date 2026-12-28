@@ -13,7 +13,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
   <script src="https://accounts.google.com/gsi/client" async defer></script>
-  <link rel="stylesheet" href="/static/style.css?v=1.5.2" />
+  <link rel="stylesheet" href="/static/style.css?v=1.5.3" />
 </head>
 <body>
   <div class="app-container">
@@ -379,7 +379,7 @@
                   <th style="width: 12%;">Size</th>
                   <th style="width: 10%;">Seeds</th>
                   <th style="width: 8%;">Peers</th>
-                  <th style="width: 10%;">Source</th>
+                  <th class="td-source" style="width: 10%;">Source</th>
                   <th style="width: 12%; text-align: right;">Action</th>
                 </tr>
               </thead>
@@ -491,7 +491,7 @@
                 <span>Only without subtitles</span>
               </label>
               <span class="timeout-label">Manual title search:</span>
-              <input type="text" id="subtitle-query-override" placeholder="e.g. Dune Part Two — works with no video" style="min-width:220px" />
+              <input type="text" id="subtitle-query-override" class="select-control" placeholder="e.g. Dune Part Two — works with no video" style="min-width:220px" />
               <button type="button" class="btn btn-secondary btn-sm" onclick="loadSubtitleVideos()" title="Look for videos again">↻ Rescan</button>
             </div>
           </div>
@@ -930,7 +930,7 @@
     </nav>
   </div>
 
-  <script src="/static/app.js?v=1.5.2"></script>
-  <script src="/static/enhancements.js?v=1.5.2"></script>
+  <script src="/static/app.js?v=1.5.3"></script>
+  <script src="/static/enhancements.js?v=1.5.3"></script>
 </body>
 </html>

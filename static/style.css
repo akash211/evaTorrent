@@ -1310,6 +1310,10 @@ body {
   cursor: pointer;
 }
 
+input.select-control {
+  cursor: text;
+}
+
 .select-control:focus {
   outline: none;
   border-color: var(--accent-cyan);
@@ -1904,6 +1908,15 @@ body {
 
 .search-table tr:hover {
   background: rgba(255, 255, 255, 0.025);
+}
+
+/* A release name has no spaces: it breaks instead of pushing the button off the screen */
+#subtitle-results-body td:first-child {
+  overflow-wrap: anywhere;
+}
+
+#subtitle-results-body .btn {
+  white-space: nowrap;
 }
 
 .search-title-cell {
@@ -2824,8 +2837,7 @@ html, body {
   .view-tab-btn.active .tab-label {
     display: inline;
   }
-  .td-source,
-  .search-table th:nth-child(5) {
+  .td-source {
     display: none;
   }
 }
@@ -2959,6 +2971,31 @@ html, body {
   .search-source-row {
     display: none;
   }
+
+  /* Subtitles: what it is on the left, the button on the right */
+  #subtitle-results-body tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 12px;
+    align-items: center;
+    padding: 12px 14px;
+    margin-bottom: 8px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+  }
+  #subtitle-results-body td {
+    padding: 0;
+    border: none;
+  }
+  #subtitle-results-body td:nth-child(2),
+  #subtitle-results-body td:nth-child(3),
+  #subtitle-results-body td:nth-child(4) {
+    display: none;
+  }
+  #subtitle-results-body .btn {
+    min-height: 40px;
+  }
   .search-cache-banner,
   .search-suggestion-box {
     flex-wrap: wrap;
@@ -2970,12 +3007,16 @@ html, body {
   #view-pane-subtitles .search-input-wrapper {
     flex-wrap: wrap;
   }
+  #view-pane-subtitles .search-icon {
+    display: none;
+  }
   #subtitle-video-select {
     min-width: 0;
-    width: calc(100% - 40px);
+    padding-left: 12px;
   }
   #btn-subtitle-search {
     width: 100%;
+    justify-content: center;
   }
   #subtitle-query-override {
     min-width: 0 !important;
