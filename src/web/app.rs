@@ -1612,6 +1612,9 @@ async fn post_speed_override(
 #[derive(Deserialize)]
 struct SubtitleVideosQuery {
     limit: Option<usize>,
+    /// Only videos without an English subtitle file.
+    #[serde(default)]
+    missing: bool,
 }
 
 async fn list_subtitle_videos(
@@ -1621,10 +1624,11 @@ async fn list_subtitle_videos(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let _ = state.require_user(&headers, None)?;
     let svc = SubtitleService::new(&state.engine_manager.download_dir, 15.0);
-    Ok(Json(json!({
-        "videos": svc.videos(q.limit.unwrap_or(500).clamp(1, 2000)),
-        "download_dir": state.engine_manager.download_dir.to_string_lossy(),
-    })))
+    let limit = q.limit.unwrap_or(2000).clamp(1, 5000);
+    let list = tokio::task::spawn_blocking(move || svc.videos(q.missing, limit))
+        .await
+        .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(Json(json!(list)))
 }
 
 #[derive(Deserialize)]

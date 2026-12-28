@@ -2,7 +2,8 @@
 //! and zip-slip-guarded `.srt`/`.vtt` extraction.
 
 use std::collections::HashSet;
-use std::io::{Cursor, Read};
+use std::fs::OpenOptions;
+use std::io::{Cursor, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -25,10 +26,19 @@ pub const MAX_ZIP_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoEntry {
+    /// Begins with the name of the folder: `downloads/…` or, in the library, `movies_shows/…`.
     pub path: String,
     pub name: String,
     pub size: u64,
     pub has_subtitle: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct VideoList {
+    pub videos: Vec<VideoEntry>,
+    /// How many videos there are, and how many of them have no English subtitle file.
+    pub total: usize,
+    pub missing: usize,
 }
 
 pub fn clean_video_title(filename: &str) -> (String, Option<i64>, Option<u32>, Option<u32>) {
@@ -93,67 +103,90 @@ pub fn clean_video_title(filename: &str) -> (String, Option<i64>, Option<u32>, O
     )
 }
 
-pub fn scan_videos(download_dir: &Path, limit: usize) -> Vec<VideoEntry> {
-    let mut entries = Vec::new();
-    if !download_dir.exists() {
-        return entries;
-    }
-    scan_dir_recursive(download_dir, download_dir, &mut entries, limit);
-    entries.sort_by_key(|a| a.name.to_lowercase());
-    entries.truncate(limit);
-    entries
+fn extension(name: &str) -> String {
+    let ext = Path::new(name).extension().and_then(|s| s.to_str());
+    ext.unwrap_or("").to_lowercase()
 }
 
-fn scan_dir_recursive(base: &Path, current: &Path, entries: &mut Vec<VideoEntry>, limit: usize) {
-    if entries.len() >= limit {
-        return;
+/// `Film.srt`, `Film.en.srt` and `Film.eng.sdh.srt` belong to `Film.mkv`. `Film.de.srt` does not
+/// count, because this is about English subtitles, nor does `Film 2.srt`.
+fn is_english_subtitle(name: &str, video_stem: &str) -> bool {
+    let stem = Path::new(name).file_stem().and_then(|s| s.to_str());
+    let Some(rest) = stem.and_then(|s| s.strip_prefix(video_stem)) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
     }
-    let Ok(read_dir) = std::fs::read_dir(current) else {
+    let tags = rest.to_lowercase();
+    let is_language =
+        |t: &str| (2..=3).contains(&t.len()) && t.chars().all(|c| c.is_ascii_alphabetic());
+    rest.starts_with('.')
+        && (tags
+            .split('.')
+            .any(|t| matches!(t, "en" | "eng" | "english"))
+            || !tags.split('.').any(is_language))
+}
+
+/// Finds all videos below `dir`. `place` is what the page calls this folder. Links are not
+/// followed, so this always comes to an end and never leaves the folder.
+fn scan(dir: &Path, place: &str, found: &mut Vec<VideoEntry>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut paths: Vec<PathBuf> = read_dir.filter_map(|e| e.ok().map(|x| x.path())).collect();
-    paths.sort();
-
-    for path in paths {
-        let Some(name_str) = path.file_name().and_then(|s| s.to_str()) else {
+    let (mut folders, mut videos, mut subtitles) = (Vec::new(), Vec::new(), Vec::new());
+    for entry in entries.flatten() {
+        let (Ok(kind), Ok(name)) = (entry.file_type(), entry.file_name().into_string()) else {
             continue;
         };
-        if path.is_dir() {
-            if !name_str.starts_with('.') && !SKIP_DIRS.contains(&name_str) {
-                scan_dir_recursive(base, &path, entries, limit);
+        let ext = extension(&name);
+        if kind.is_dir() {
+            if !name.starts_with('.') && !SKIP_DIRS.contains(&name.as_str()) {
+                folders.push(name);
             }
-            continue;
+        } else if kind.is_file() && VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+            videos.push((name, entry.metadata().map_or(0, |m| m.len())));
+        } else if kind.is_file() && SUBTITLE_EXTENSIONS.contains(&ext.as_str()) {
+            subtitles.push(name);
         }
-        let ext = path
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if !VIDEO_EXTENSIONS.contains(&ext.as_str()) {
-            continue;
-        }
-        let Ok(rel) = path.strip_prefix(base) else {
-            continue;
-        };
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        let size = path.metadata().map(|m| m.len()).unwrap_or(0);
-        let stem = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(name_str);
-        let parent = path.parent().unwrap_or(base);
-        let has_subtitle = SUBTITLE_EXTENSIONS.iter().any(|s_ext| {
-            parent.join(format!("{}.{}", stem, s_ext)).exists()
-                || parent.join(format!("{}.en.{}", stem, s_ext)).exists()
-        });
-        entries.push(VideoEntry {
-            path: rel_str,
-            name: name_str.to_string(),
+    }
+    for (name, size) in videos {
+        let stem = Path::new(&name).file_stem().and_then(|s| s.to_str());
+        let has_subtitle =
+            stem.is_some_and(|stem| subtitles.iter().any(|s| is_english_subtitle(s, stem)));
+        found.push(VideoEntry {
+            path: format!("{place}/{name}"),
+            name,
             size,
             has_subtitle,
         });
-        if entries.len() >= limit {
-            return;
+    }
+    for name in folders {
+        scan(&dir.join(&name), &format!("{place}/{name}"), found);
+    }
+}
+
+/// Saves a subtitle as `Film.en.srt`, or as `Film.en.2.srt` if that is there already: players
+/// read the language from the name, and nothing is ever replaced. Returns the name.
+fn save_beside(video: &Path, content: &[u8], ext: &str) -> std::io::Result<String> {
+    let stem = video
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("subtitle");
+    let mut number = 1;
+    loop {
+        let name = match number {
+            1 => format!("{stem}.en{ext}"),
+            _ => format!("{stem}.en.{number}{ext}"),
+        };
+        let new_file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(video.with_file_name(&name));
+        match new_file {
+            Ok(mut file) => return file.write_all(content).map(|()| name),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => number += 1,
+            Err(e) => return Err(e),
         }
     }
 }
@@ -271,7 +304,8 @@ pub fn extract_subtitle_from_bytes(payload: &[u8], url: &str) -> Result<(Vec<u8>
 }
 
 pub struct SubtitleService {
-    pub download_dir: PathBuf,
+    /// The folders whose videos are offered, each with the name that the page uses for it.
+    folders: Vec<(String, PathBuf)>,
     pub timeout_secs: f64,
 }
 
@@ -318,15 +352,55 @@ async fn resolve_oscom_link(client: &reqwest::Client, download_url: &str) -> Str
 }
 
 impl SubtitleService {
+    /// The download folder and, if `EVA_LIBRARY_DIR` is set, the folder of finished films.
     pub fn new(download_dir: impl AsRef<Path>, timeout_secs: f64) -> Self {
+        let library = PathBuf::from(std::env::var("EVA_LIBRARY_DIR").unwrap_or_default().trim());
+        let mut folders: Vec<(String, PathBuf)> = Vec::new();
+        for dir in [download_dir.as_ref().to_path_buf(), library] {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            let mut name = dir.file_name().map_or_else(
+                || "downloads".to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            if folders.iter().any(|(other, _)| *other == name) {
+                name.push_str(" (library)");
+            }
+            folders.push((name, dir));
+        }
         Self {
-            download_dir: download_dir.as_ref().to_path_buf(),
+            folders,
             timeout_secs,
         }
     }
 
-    pub fn videos(&self, limit: usize) -> Vec<VideoEntry> {
-        scan_videos(&self.download_dir, limit)
+    pub fn videos(&self, only_missing: bool, limit: usize) -> VideoList {
+        let mut videos = Vec::new();
+        for (name, dir) in &self.folders {
+            scan(dir, name, &mut videos);
+        }
+        let total = videos.len();
+        let missing = videos.iter().filter(|v| !v.has_subtitle).count();
+        if only_missing {
+            videos.retain(|v| !v.has_subtitle);
+        }
+        videos.sort_by_key(|v| v.name.to_lowercase());
+        videos.truncate(limit);
+        VideoList {
+            videos,
+            total,
+            missing,
+        }
+    }
+
+    /// The file behind a path from the page. Nothing outside the folders can be reached.
+    fn resolve(&self, path: &str) -> Option<PathBuf> {
+        let (folder, rest) = path.split_once('/')?;
+        let (_, dir) = self.folders.iter().find(|(name, _)| name == folder)?;
+        let mut steps = Path::new(rest).components();
+        let inside = steps.all(|step| matches!(step, Component::Normal(_)));
+        (inside && !rest.is_empty()).then(|| dir.join(rest))
     }
 
     pub async fn search(&self, query: &str, limit: usize) -> Result<Value, String> {
@@ -387,24 +461,16 @@ impl SubtitleService {
 
     pub async fn download_for_video(
         &self,
-        video_rel: &str,
+        video: &str,
         download_url: &str,
         provider: &str,
         detail_url: &str,
     ) -> Result<Value, String> {
-        if video_rel.contains("..") || Path::new(video_rel).is_absolute() {
-            return Err("Video path escapes the download directory.".to_string());
-        }
-        let target_video = self.download_dir.join(video_rel);
-        if !target_video.is_file() {
-            return Err("Selected video not found in Downloads.".to_string());
-        }
-        let v_ext = target_video
-            .extension()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_lowercase();
-        if !VIDEO_EXTENSIONS.contains(&v_ext.as_str()) {
+        let target_video = self
+            .resolve(video)
+            .filter(|path| path.is_file())
+            .ok_or("Selected video not found.")?;
+        if !VIDEO_EXTENSIONS.contains(&extension(video).as_str()) {
             return Err("Selected file is not a video.".to_string());
         }
         if !download_url.starts_with("http://") && !download_url.starts_with("https://") {
@@ -435,33 +501,14 @@ impl SubtitleService {
         let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
         let (content, ext) = extract_subtitle_from_bytes(&bytes, &effective_url)?;
 
-        let stem = target_video
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("subtitle");
-        let parent = target_video.parent().unwrap_or(&self.download_dir);
-        let mut sibling = parent.join(format!("{}{}", stem, ext));
-        if sibling.exists() {
-            sibling = parent.join(format!("{}.en{}", stem, ext));
-        }
-        std::fs::write(&sibling, &content).map_err(|e| e.to_string())?;
-
-        let rel_saved = sibling
-            .strip_prefix(&self.download_dir)
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| {
-                sibling
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("subtitle.srt")
-                    .to_string()
-            });
+        let name = save_beside(&target_video, &content, &ext).map_err(|e| e.to_string())?;
+        let folder = video.rsplit_once('/').map_or("", |(folder, _)| folder);
 
         Ok(json!({
             "success": true,
             "provider": provider,
-            "video": video_rel,
-            "saved_as": rel_saved,
+            "video": video,
+            "saved_as": format!("{folder}/{name}"),
             "size_bytes": content.len(),
             "format": ext.trim_start_matches('.'),
         }))

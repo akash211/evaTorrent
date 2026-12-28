@@ -76,6 +76,7 @@ async function checkAuth() {
       connectWebSocket();
       loadRecentSearches();
       loadSpeedProfiles();
+      if (currentMainView === 'subtitles') loadSubtitleVideos(); // it was empty before the sign-in
       return true;
     }
   } catch (err) {
@@ -2202,24 +2203,32 @@ let subtitleResults = [];
 async function loadSubtitleVideos() {
   const sel = document.getElementById('subtitle-video-select');
   const meta = document.getElementById('subtitle-video-meta');
+  const missingOnly = document.getElementById('subtitle-missing-only')?.checked;
   try {
-    const res = await fetch('/api/subtitles/videos');
+    const res = await fetch('/api/subtitles/videos' + (missingOnly ? '?missing=true' : ''));
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
+    // A video that has just got its subtitle stays selected, so that another one can be tried.
+    const current = subtitleVideos.find(v => sel && v.path === sel.value);
     subtitleVideos = data.videos || [];
-    const current = sel ? sel.value : '';
+    if (current && !subtitleVideos.some(v => v.path === current.path)) {
+      subtitleVideos.unshift({ ...current, has_subtitle: true });
+    }
     if (sel) {
-      sel.innerHTML = '<option value="">Select a movie / episode from Downloads…</option>' +
-        subtitleVideos.map(v => {
+      const folders = [...new Set(subtitleVideos.map(v => v.path.split('/')[0]))].sort();
+      sel.innerHTML = '<option value="">Select a movie / episode…</option>' + folders.map(folder => {
+        const options = subtitleVideos.filter(v => v.path.startsWith(folder + '/')).map(v => {
           const tag = v.has_subtitle ? ' ✅' : '';
           return `<option value="${escapeHtml(v.path)}">${escapeHtml(v.name)}${tag} (${formatBytes(v.size)})</option>`;
-        }).join('');
-      if (current && subtitleVideos.some(v => v.path === current)) sel.value = current;
+        });
+        return `<optgroup label="${escapeHtml(folder)}">${options.join('')}</optgroup>`;
+      }).join('');
+      if (current) sel.value = current.path;
     }
     if (meta) {
-      meta.textContent = subtitleVideos.length
-        ? `${subtitleVideos.length} video(s) in Downloads. ✅ = already has a matching subtitle.`
-        : 'No video files found in Downloads yet.';
+      meta.textContent = !data.total ? 'No video files found yet.'
+        : `${data.missing} of ${data.total} videos have no English subtitle file.` +
+          (missingOnly ? ' Untick "Only without subtitles" to see all.' : ' ✅ = has one.');
     }
   } catch (err) {
     if (meta) meta.textContent = 'Failed to list videos: ' + err.message;

@@ -1493,6 +1493,11 @@ body {
   transition: var(--transition-fast);
 }
 
+/* Room for the icon at the left */
+.search-input-wrapper .select-control {
+  padding-left: 44px;
+}
+
 .search-input-wrapper input:focus {
   outline: none;
   border-color: var(--accent-cyan);

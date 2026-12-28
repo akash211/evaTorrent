@@ -45,5 +45,8 @@ services:
       # Folder for a note about every finished download, for a program that takes the files over
       # (e.g. /downloads/.finished); empty = no notes
       - EVA_FINISHED_DIR=
+      # Folder where the finished films are kept: the Subtitles tab offers them too. Mount it
+      # above with write access; empty = only the download folder
+      - EVA_LIBRARY_DIR=
       # Optional keyed subtitle provider (keyless Yify first)
       - OPENSUBTITLES_API_KEY=
