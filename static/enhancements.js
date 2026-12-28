@@ -416,7 +416,7 @@
     var sel = evaEl('subtitle-video-select');
     var video = sel ? sel.value : '';
     if (r && !video) {
-      var link = r.download_url || r.detail_url || '';
+      var link = r.detail_url || r.download_url || ''; // the page of the subtitle opens in a browser
       try {
         if (navigator.clipboard && link) await navigator.clipboard.writeText(link);
         if (typeof showToast === 'function') {

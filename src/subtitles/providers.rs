@@ -308,6 +308,9 @@ pub async fn search_opensubtitles_org(
     results
 }
 
+/// Stands before the number of a file in our results, see `download_address`.
+const OPENSUBTITLES_COM_FILE: &str = "https://api.opensubtitles.com/api/v1/download/";
+
 /// The title names the film or episode. The release alone, "1080p.AMZN.WEB-DL" for example, does
 /// not say which one a subtitle is for.
 fn from_opensubtitles_com(item: &serde_json::Value) -> SubtitleResult {
@@ -339,60 +342,103 @@ fn from_opensubtitles_com(item: &serde_json::Value) -> SubtitleResult {
         downloads: attrs["download_count"].as_u64().unwrap_or(0),
         provider: "opensubtitles_com".to_string(),
         download_url: match attrs["files"][0]["file_id"].as_u64() {
-            Some(id) => format!("https://api.opensubtitles.com/api/v1/download/{id}"),
+            Some(id) => format!("{OPENSUBTITLES_COM_FILE}{id}"),
             None => detail_url.clone(),
         },
         detail_url,
     }
 }
 
-/// Keyed OpenSubtitles.com search (only returns results when
-/// `OPENSUBTITLES_API_KEY` is set). Free keys at opensubtitles.com.
-///
-/// Stores the API download endpoint (`/api/v1/download/{file_id}`) as the
-/// download URL; `download_for_video` exchanges it for a temporary file link.
+/// What to ask OpenSubtitles.com for a film or an episode. Sorted and in small letters, because
+/// the site answers everything else with a detour.
+fn opensubtitles_com_search(query: &str, episode: Option<(u32, u32)>) -> Vec<(&str, String)> {
+    let mut wanted = vec![
+        ("foreign_parts_only", "exclude".to_string()),
+        ("languages", "en".to_string()),
+        ("order_by", "download_count".to_string()),
+        ("order_direction", "desc".to_string()),
+        ("query", query.to_lowercase()),
+    ];
+    if let Some((season, episode)) = episode {
+        wanted.push(("episode_number", episode.to_string()));
+        wanted.push(("season_number", season.to_string()));
+    }
+    wanted.sort();
+    wanted
+}
+
+/// The site wants the key, and the name and version of the app, with every request.
+fn opensubtitles_com(request: reqwest::RequestBuilder, api_key: &str) -> reqwest::RequestBuilder {
+    request
+        .header("Api-Key", api_key)
+        .header("Accept", "application/json")
+        .header(
+            "User-Agent",
+            concat!("evaTorrent v", env!("CARGO_PKG_VERSION")),
+        )
+}
+
+fn opensubtitles_com_key() -> String {
+    let key = std::env::var("OPENSUBTITLES_API_KEY").unwrap_or_default();
+    key.trim().to_string()
+}
+
+/// Search with the key of OpenSubtitles.com; without one this site is left out.
 pub async fn search_opensubtitles_com(
     client: &reqwest::Client,
     query: &str,
     episode: Option<(u32, u32)>,
     limit: usize,
 ) -> Vec<SubtitleResult> {
-    let api_key = std::env::var("OPENSUBTITLES_API_KEY").unwrap_or_default();
-    if api_key.trim().is_empty() {
+    let api_key = opensubtitles_com_key();
+    if api_key.is_empty() {
         return Vec::new();
     }
-    let numbers = episode.map_or(Vec::new(), |(season, episode)| {
-        vec![("season_number", season), ("episode_number", episode)]
-    });
-    let Ok(resp) = client
+    let request = client
         .get("https://api.opensubtitles.com/api/v1/subtitles")
-        .query(&numbers)
-        .query(&[
-            ("query", query),
-            ("languages", "en"),
-            ("order_by", "download_count"),
-            ("order_direction", "desc"),
-        ])
-        .header("Api-Key", api_key.trim())
-        .header("Accept", "application/json")
+        .query(&opensubtitles_com_search(query, episode));
+    let Ok(answer) = opensubtitles_com(request, &api_key).send().await else {
+        return Vec::new();
+    };
+    let answer: serde_json::Value = answer.json().await.unwrap_or_default();
+    let found = answer["data"].as_array().cloned().unwrap_or_default();
+    found
+        .iter()
+        .take(limit)
+        .map(from_opensubtitles_com)
+        .collect()
+}
+
+/// Where a result can be fetched. OpenSubtitles.com makes a link for every single download, and
+/// each one counts for the limit per day. The addresses of the other sites work as they are.
+pub async fn download_address(client: &reqwest::Client, url: &str) -> Result<String, String> {
+    let file_id = url.strip_prefix(OPENSUBTITLES_COM_FILE);
+    let Some(file_id) = file_id.and_then(|id| id.parse().ok()) else {
+        return Ok(url.to_string());
+    };
+    let answer = opensubtitles_com_link(client, &opensubtitles_com_key(), file_id)
         .send()
         .await
-    else {
-        return Vec::new();
-    };
-    if !resp.status().is_success() {
-        return Vec::new();
-    }
-    let Ok(payload): Result<serde_json::Value, _> = resp.json().await else {
-        return Vec::new();
-    };
+        .map_err(|e| format!("OpenSubtitles.com does not answer: {e}"))?;
+    link_in(&answer.json().await.unwrap_or_default())
+}
 
-    let items = payload["data"].as_array();
-    items
-        .map(|items| items.iter().take(limit).map(from_opensubtitles_com))
-        .into_iter()
-        .flatten()
-        .collect()
+fn opensubtitles_com_link(
+    client: &reqwest::Client,
+    api_key: &str,
+    file_id: u64,
+) -> reqwest::RequestBuilder {
+    let request = client.post("https://api.opensubtitles.com/api/v1/download");
+    opensubtitles_com(request, api_key)
+        .json(&serde_json::json!({"file_id": file_id, "sub_format": "srt"}))
+}
+
+fn link_in(answer: &serde_json::Value) -> Result<String, String> {
+    match (answer["link"].as_str(), answer["message"].as_str()) {
+        (Some(link), _) if link.starts_with("https://") => Ok(link.to_string()),
+        (_, Some(reason)) => Err(format!("OpenSubtitles.com: {}", reason.trim())),
+        _ => Err("OpenSubtitles.com gave no link for this subtitle.".to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -425,6 +471,62 @@ mod tests {
                 "parent_title": "The Bear", "season_number": 3, "episode_number": 4}}});
         let result = from_opensubtitles_com(&episode);
         assert_eq!(result.title, "The Bear S03E04 Violet");
+    }
+
+    #[test]
+    fn the_search_leaves_out_subtitles_for_a_few_foreign_lines_only() {
+        // Such a file has three lines for a whole film, and it is often the most downloaded one.
+        assert_eq!(
+            opensubtitles_com_search("The Bear", Some((3, 4))),
+            [
+                // Sorted and in small letters: anything else is answered with a detour.
+                ("episode_number", "4".to_string()),
+                ("foreign_parts_only", "exclude".to_string()),
+                ("languages", "en".to_string()),
+                ("order_by", "download_count".to_string()),
+                ("order_direction", "desc".to_string()),
+                ("query", "the bear".to_string()),
+                ("season_number", "3".to_string()),
+            ]
+        );
+        let film = opensubtitles_com_search("Khufiya", None);
+        assert!(!film.iter().any(|(name, _)| name.ends_with("_number")));
+    }
+
+    #[test]
+    fn a_file_is_asked_for_at_the_address_that_the_site_has() {
+        let request = opensubtitles_com_link(&reqwest::Client::new(), "the key", 8339632)
+            .build()
+            .unwrap();
+        assert_eq!(request.method(), "POST");
+        assert_eq!(
+            request.url().as_str(),
+            "https://api.opensubtitles.com/api/v1/download"
+        );
+        assert_eq!(request.headers()["Api-Key"], "the key");
+        let body = request.body().unwrap().as_bytes().unwrap();
+        let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"file_id": 8339632, "sub_format": "srt"})
+        );
+    }
+
+    #[test]
+    fn the_answer_has_the_link_or_says_why_not() {
+        let link = "https://www.opensubtitles.com/download/ABC/subfile/film.srt";
+        let answer = serde_json::json!({"link": link, "requests": 1, "remaining": 99});
+        assert_eq!(link_in(&answer), Ok(link.to_string()));
+        let answer = serde_json::json!({"requests": 101, "remaining": -1,
+            "message": "You have downloaded your allowed 100 subtitles for 24h."});
+        assert_eq!(
+            link_in(&answer).unwrap_err(),
+            "OpenSubtitles.com: You have downloaded your allowed 100 subtitles for 24h."
+        );
+        assert_eq!(
+            link_in(&serde_json::Value::Null).unwrap_err(),
+            "OpenSubtitles.com gave no link for this subtitle."
+        );
     }
 
     const MOVIE_ROW: &str = r#"<tr data-id="242360">

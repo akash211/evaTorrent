@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::subtitles::providers::{
-    search_opensubtitles_com, search_opensubtitles_org, search_yify, SubtitleResult,
+    download_address, search_opensubtitles_com, search_opensubtitles_org, search_yify,
+    SubtitleResult,
 };
 
 pub const VIDEO_EXTENSIONS: &[&str] = &[
@@ -309,48 +310,6 @@ pub struct SubtitleService {
     pub timeout_secs: f64,
 }
 
-/// OpenSubtitles.com file links (`/api/v1/download/{file_id}`) are not direct
-/// downloads: they must be exchanged via POST + API key for a temporary link.
-/// Any other URL passes through untouched (failure also falls back to it).
-async fn resolve_oscom_link(client: &reqwest::Client, download_url: &str) -> String {
-    if !download_url.contains("api.opensubtitles.com/api/v1/download/") {
-        return download_url.to_string();
-    }
-    let api_key = std::env::var("OPENSUBTITLES_API_KEY").unwrap_or_default();
-    if api_key.trim().is_empty() {
-        return download_url.to_string();
-    }
-    let file_id: u64 = download_url
-        .rsplit('/')
-        .next()
-        .and_then(|s| s.split(['?', '#']).next()?.parse().ok())
-        .unwrap_or(0);
-    if file_id == 0 {
-        return download_url.to_string();
-    }
-    let Ok(resp) = client
-        .post(download_url)
-        .header("Api-Key", api_key.trim())
-        .header("Accept", "application/json")
-        .json(&serde_json::json!({"file_id": file_id}))
-        .send()
-        .await
-    else {
-        return download_url.to_string();
-    };
-    if !resp.status().is_success() {
-        return download_url.to_string();
-    }
-    if let Ok(v) = resp.json::<serde_json::Value>().await {
-        if let Some(link) = v.get("link").and_then(|l| l.as_str()) {
-            if link.starts_with("http://") || link.starts_with("https://") {
-                return link.to_string();
-            }
-        }
-    }
-    download_url.to_string()
-}
-
 impl SubtitleService {
     /// The download folder and, if `EVA_LIBRARY_DIR` is set, the folder of finished films.
     pub fn new(download_dir: impl AsRef<Path>, timeout_secs: f64) -> Self {
@@ -486,7 +445,7 @@ impl SubtitleService {
             .build()
             .map_err(|e| e.to_string())?;
 
-        let effective_url = resolve_oscom_link(&client, download_url).await;
+        let effective_url = download_address(&client, download_url).await?;
         let mut req = client.get(effective_url.clone());
         if detail_url.starts_with("http://") || detail_url.starts_with("https://") {
             req = req.header("Referer", detail_url);
