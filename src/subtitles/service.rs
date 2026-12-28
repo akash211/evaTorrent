@@ -403,8 +403,8 @@ impl SubtitleService {
         (inside && !rest.is_empty()).then(|| dir.join(rest))
     }
 
-    pub async fn search(&self, query: &str, limit: usize) -> Result<Value, String> {
-        let q = query.trim();
+    pub async fn search(&self, wanted: &Wanted, limit: usize) -> Result<Value, String> {
+        let q = wanted.title.trim();
         if q.is_empty() {
             return Err("Search query is required.".to_string());
         }
@@ -415,25 +415,28 @@ impl SubtitleService {
             .map_err(|e| e.to_string())?;
 
         let mut results: Vec<SubtitleResult> = Vec::new();
-        results.extend(search_yify(&client, q, limit).await);
+        if wanted.episode.is_none() {
+            results.extend(search_yify(&client, q, limit).await); // films only
+        }
         let oscom_keyed = !std::env::var("OPENSUBTITLES_API_KEY")
             .unwrap_or_default()
             .trim()
             .is_empty();
         if oscom_keyed && results.len() < limit {
-            results.extend(search_opensubtitles_com(&client, q, limit).await);
+            results.extend(search_opensubtitles_com(&client, q, wanted.episode, limit).await);
         }
         if results.len() < limit {
-            results.extend(search_opensubtitles_org(&client, q, limit).await);
+            results.extend(search_opensubtitles_org(&client, &wanted.to_string(), limit).await);
         }
 
-        // Rank like the Python engine: most-downloaded first, then rating.
+        // The sites also send films that only sound alike: the best match first, then the
+        // most downloaded, then the best rated.
         results.sort_by(|a, b| {
-            b.downloads.cmp(&a.downloads).then(
-                b.rating
-                    .partial_cmp(&a.rating)
-                    .unwrap_or(std::cmp::Ordering::Equal),
-            )
+            wanted
+                .match_of(&b.title)
+                .total_cmp(&wanted.match_of(&a.title))
+                .then(b.downloads.cmp(&a.downloads))
+                .then(b.rating.total_cmp(&a.rating))
         });
         let mut seen = HashSet::new();
         let mut ranked = Vec::new();
@@ -451,7 +454,7 @@ impl SubtitleService {
             providers.push("opensubtitles_com");
         }
         Ok(json!({
-            "query": q,
+            "query": wanted.to_string(),
             "language": "en",
             "results": ranked,
             "providers_queried": providers,
@@ -512,5 +515,174 @@ impl SubtitleService {
             "size_bytes": content.len(),
             "format": ext.trim_start_matches('.'),
         }))
+    }
+}
+
+/// What to look for: the title for the sites, for an episode its numbers, and all words that are
+/// known about the video, to put the best match first.
+#[derive(Debug)]
+pub struct Wanted {
+    pub title: String,
+    pub episode: Option<(u32, u32)>,
+    words: HashSet<String>,
+}
+
+/// "DC League of Super-Pets (2022)" becomes dc, league, of, super, pets, 2022.
+fn words(text: &str) -> HashSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+impl Wanted {
+    fn new(title: &str, episode: Option<(u32, u32)>, all_we_know: &str) -> Self {
+        let mut wanted = Self {
+            title: title.to_string(),
+            episode,
+            words: words(all_we_know),
+        };
+        wanted.words.extend(words(&wanted.to_string()));
+        wanted
+    }
+
+    /// `movies_shows/The Bear (2022)/Season 03/The Bear Violet S03E04.mkv` is "The Bear", 3x04.
+    pub fn from_video(path: &str) -> Self {
+        let steps: Vec<&str> = path.split('/').collect();
+        let name = steps[steps.len() - 1];
+        let (title, _, season, episode) = clean_video_title(name);
+        let (Some(season), Some(episode)) = (season, episode) else {
+            return Self::new(&title, None, name);
+        };
+        // The show is the folder above "Season 03", else what the file name has before the number.
+        let show = match steps[..] {
+            [_, .., show, folder, _] if folder.to_lowercase().starts_with("season") => show,
+            _ => episode_mark().find(name).map_or("", |m| &name[..m.start()]),
+        };
+        let show = match show {
+            "" => title,
+            _ => clean_video_title(&format!("{show}.x")).0,
+        };
+        Self::new(&show, Some((season, episode)), name)
+    }
+
+    /// Words that somebody typed, for example "the bear s03e04".
+    pub fn from_text(text: &str) -> Self {
+        let text = text.trim();
+        let Some(mark) = episode_mark().captures(text) else {
+            return Self::new(text, None, "");
+        };
+        let number = |i: usize| mark[i].parse().unwrap_or(0);
+        let show = text.replace(&mark[0], " ");
+        Self::new(show.trim(), Some((number(1), number(2))), "")
+    }
+
+    /// How much of a result's title is known about the video, from 0 to 1.
+    fn match_of(&self, title: &str) -> f64 {
+        let theirs = words(title);
+        theirs.intersection(&self.words).count() as f64 / theirs.len().max(1) as f64
+    }
+}
+
+impl std::fmt::Display for Wanted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.title)?;
+        match self.episode {
+            Some((season, episode)) => write!(f, " S{season:02}E{episode:02}"),
+            None => Ok(()),
+        }
+    }
+}
+
+fn episode_mark() -> Regex {
+    Regex::new(r"(?i)s(\d{1,2})[ ._]?e(\d{1,3})").unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wanted(path: &str) -> (String, Option<(u32, u32)>) {
+        let w = Wanted::from_video(path);
+        (w.title, w.episode)
+    }
+
+    #[test]
+    fn an_episode_is_searched_by_its_show_and_number() {
+        for (path, title, episode) in [
+            // In the library the show is a folder; the file name also has the episode's title.
+            (
+                "movies_shows/The Bear (2022)/Season 03/The Bear Violet S03E04.mkv",
+                "The Bear",
+                Some((3, 4)),
+            ),
+            // In the download folder it is what comes before the number.
+            (
+                "downloads/The.Bear.S03E04.Violet.1080p.WEB.h264-ETHEL.mkv",
+                "The Bear",
+                Some((3, 4)),
+            ),
+            ("downloads/x/Season 1/S01E02.mkv", "x", Some((1, 2))),
+            ("downloads/S01E02.mkv", "S01E02", Some((1, 2))),
+            (
+                "movies_shows/Mulholland Drive (2001).mp4",
+                "Mulholland Drive",
+                None,
+            ),
+            (
+                "movies_shows/Dune Part Two (2024)/Dune Part Two (2024).mp4",
+                "Dune Part Two",
+                None,
+            ),
+        ] {
+            assert_eq!(wanted(path), (title.to_string(), episode), "{path}");
+        }
+        let typed = Wanted::from_text(" the bear s03e04 ");
+        assert_eq!(
+            (typed.title.as_str(), typed.episode),
+            ("the bear", Some((3, 4)))
+        );
+        let typed = Wanted::from_text("Mr. Nobody");
+        assert_eq!((typed.title.as_str(), typed.episode), ("Mr. Nobody", None));
+    }
+
+    #[test]
+    fn the_right_film_comes_first() {
+        let first = |video: &str, titles: &[&str]| {
+            let w = Wanted::from_video(video);
+            let mut sorted = titles.to_vec();
+            sorted.sort_by(|a, b| w.match_of(b).total_cmp(&w.match_of(a)));
+            sorted[0].to_string()
+        };
+        assert_eq!(
+            first(
+                "movies_shows/Dc League Of Super Pets Msubs MoviezVerse org (2022).mkv",
+                &[
+                    "LEGO DC Comics Super Heroes: Justice League vs. Bizarro League (2015)",
+                    "League of Gods (2016)",
+                    "DC League of Super-Pets (2022)",
+                ],
+            ),
+            "DC League of Super-Pets (2022)"
+        );
+        assert_eq!(
+            first(
+                "movies_shows/life is beautiful/Life Is Beautiful Full Movie (1997).mp4",
+                &["Life Is Beautiful (2022)", "Life Is Beautiful (1997)"],
+            ),
+            "Life Is Beautiful (1997)"
+        );
+        // Two shows of the same name: the title of the episode decides.
+        assert_eq!(
+            first(
+                "movies_shows/The Twilight Zone (1959)/Season 01/The Twilight Zone Where Is Everybody S01E01 (1959).mkv",
+                &[
+                    "The Twilight Zone S01E01 Shatterday / A Little Peace and Quiet",
+                    "The Twilight Zone S01E01 Where Is Everybody?",
+                ],
+            ),
+            "The Twilight Zone S01E01 Where Is Everybody?"
+        );
     }
 }

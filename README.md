@@ -78,6 +78,7 @@ evaTorrent v1.0.0 (`rust-rewrite` branch) replaces the Python `asyncio` runtime 
 - **`EVA_LIBRARY_DIR`**: the folder where finished films and shows are kept. The Subtitles tab offers its videos too, not only those in the download folder. evaTorrent has to be allowed to write there, because a subtitle is saved beside its video.
 - **Only without subtitles** (on by default) shows the videos that have no English subtitle file yet. Untick it to see all.
 - A subtitle is saved as `Film.en.srt`, so that players know the language. A second one becomes `Film.en.2.srt`; nothing is replaced.
+- **v1.5.1**: an episode is searched by its show, season and number, the best match comes first, and every result says which film or episode it is for.
 
 ---
 

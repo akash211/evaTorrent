@@ -308,6 +308,44 @@ pub async fn search_opensubtitles_org(
     results
 }
 
+/// The title names the film or episode. The release alone, "1080p.AMZN.WEB-DL" for example, does
+/// not say which one a subtitle is for.
+fn from_opensubtitles_com(item: &serde_json::Value) -> SubtitleResult {
+    let attrs = &item["attributes"];
+    let film = &attrs["feature_details"];
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or("").trim().to_string();
+    let release = text(&attrs["release"]);
+    let name = text(&film["title"]);
+    let show = text(&film["parent_title"]);
+    let numbers = (
+        film["season_number"].as_u64(),
+        film["episode_number"].as_u64(),
+    );
+    let title = match (numbers, film["year"].as_u64()) {
+        _ if name.is_empty() => release.clone(),
+        ((Some(season), Some(episode)), _) => {
+            format!("{show} S{season:02}E{episode:02} {name}")
+        }
+        (_, Some(year)) => format!("{name} ({year})"),
+        _ => name,
+    };
+    let detail_url = text(&attrs["url"]);
+    SubtitleResult {
+        id: format!("oscom:{}", text(&item["id"])),
+        title,
+        language: "en".to_string(),
+        release: release.chars().take(120).collect(),
+        rating: attrs["ratings"].as_f64().unwrap_or(0.0),
+        downloads: attrs["download_count"].as_u64().unwrap_or(0),
+        provider: "opensubtitles_com".to_string(),
+        download_url: match attrs["files"][0]["file_id"].as_u64() {
+            Some(id) => format!("https://api.opensubtitles.com/api/v1/download/{id}"),
+            None => detail_url.clone(),
+        },
+        detail_url,
+    }
+}
+
 /// Keyed OpenSubtitles.com search (only returns results when
 /// `OPENSUBTITLES_API_KEY` is set). Free keys at opensubtitles.com.
 ///
@@ -316,14 +354,19 @@ pub async fn search_opensubtitles_org(
 pub async fn search_opensubtitles_com(
     client: &reqwest::Client,
     query: &str,
+    episode: Option<(u32, u32)>,
     limit: usize,
 ) -> Vec<SubtitleResult> {
     let api_key = std::env::var("OPENSUBTITLES_API_KEY").unwrap_or_default();
     if api_key.trim().is_empty() {
         return Vec::new();
     }
+    let numbers = episode.map_or(Vec::new(), |(season, episode)| {
+        vec![("season_number", season), ("episode_number", episode)]
+    });
     let Ok(resp) = client
         .get("https://api.opensubtitles.com/api/v1/subtitles")
+        .query(&numbers)
         .query(&[
             ("query", query),
             ("languages", "en"),
@@ -344,68 +387,12 @@ pub async fn search_opensubtitles_com(
         return Vec::new();
     };
 
-    let mut results = Vec::new();
-    if let Some(items) = payload.get("data").and_then(|d| d.as_array()) {
-        for item in items.iter().take(limit) {
-            let attrs = item.get("attributes");
-            let files = attrs
-                .and_then(|a| a.get("files"))
-                .and_then(|f| f.as_array());
-            let file_id = files
-                .and_then(|f| f.first())
-                .and_then(|f| f.get("file_id"))
-                .and_then(|v| v.as_u64());
-            let movie_name = attrs
-                .and_then(|a| a.get("movie_name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let release = attrs
-                .and_then(|a| a.get("release"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let title = if !release.is_empty() {
-                release.to_string()
-            } else if !movie_name.is_empty() {
-                movie_name.to_string()
-            } else {
-                query.to_string()
-            };
-            let rating = attrs
-                .and_then(|a| a.get("ratings"))
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let downloads = attrs
-                .and_then(|a| a.get("download_count"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let detail = attrs
-                .and_then(|a| a.get("url"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let dl = match file_id {
-                Some(id) => format!("https://api.opensubtitles.com/api/v1/download/{}", id),
-                None => detail.clone(),
-            };
-            let id = item
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or_default()
-                .to_string();
-            results.push(SubtitleResult {
-                id: format!("oscom:{}", id),
-                title,
-                language: "en".to_string(),
-                release: release.chars().take(120).collect(),
-                rating,
-                downloads,
-                provider: "opensubtitles_com".to_string(),
-                download_url: dl,
-                detail_url: detail,
-            });
-        }
-    }
-    results
+    let items = payload["data"].as_array();
+    items
+        .map(|items| items.iter().take(limit).map(from_opensubtitles_com))
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 #[cfg(test)]
@@ -415,6 +402,30 @@ mod tests {
     // Fixtures captured from the live site (Oct 2026): the legacy
     // server-rendered `/search?q=` page is gone, results are AJAX + rows.
     const AJAX_JSON: &str = r#"[{"movie":"Knock Knock 2015","imdb":"tt3605418"}]"#;
+
+    #[test]
+    fn a_result_says_which_film_or_episode_it_is_for() {
+        // As the site answered in December 2026. The release alone does not name the film.
+        let film = serde_json::json!({"id": "7", "attributes": {
+            "release": "1080p.AMZN.WEB-DL.DDP5.1.H.264-CMRG", "download_count": 149188, "ratings": 8.5,
+            "url": "https://www.opensubtitles.com/en/subtitles/7", "files": [{"file_id": 42}],
+            "feature_details": {"feature_type": "Movie", "title": "DC League of Super-Pets",
+                "year": 2022, "parent_title": null, "season_number": null, "episode_number": null}}});
+        let result = from_opensubtitles_com(&film);
+        assert_eq!(result.title, "DC League of Super-Pets (2022)");
+        assert_eq!(result.release, "1080p.AMZN.WEB-DL.DDP5.1.H.264-CMRG");
+        assert_eq!(result.downloads, 149188);
+        assert_eq!(
+            result.download_url,
+            "https://api.opensubtitles.com/api/v1/download/42"
+        );
+        let episode = serde_json::json!({"id": "8", "attributes": {
+            "release": "The.Bear.S03E04.1080p", "files": [{"file_id": 43}],
+            "feature_details": {"feature_type": "Episode", "title": "Violet", "year": 2024,
+                "parent_title": "The Bear", "season_number": 3, "episode_number": 4}}});
+        let result = from_opensubtitles_com(&episode);
+        assert_eq!(result.title, "The Bear S03E04 Violet");
+    }
 
     const MOVIE_ROW: &str = r#"<tr data-id="242360">
         <td class="rating-cell"><span class="label label-success">1</span></td>

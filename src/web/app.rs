@@ -37,7 +37,7 @@ use crate::metadata::cache::DiscoverCacheManager;
 use crate::metadata::{keys_configured, lookup_media};
 use crate::search::cache::SearchCacheManager;
 use crate::search::service::SearchService;
-use crate::subtitles::service::{clean_video_title, SubtitleService};
+use crate::subtitles::service::{SubtitleService, Wanted};
 use crate::torrent::{fetch_torrent_from_caches, is_metainfo_of};
 use crate::web::ws::WebSocketManager;
 use crate::VERSION;
@@ -1644,37 +1644,23 @@ async fn search_subtitles(
     Query(sq): Query<SubtitleSearchQuery>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let _ = state.require_user(&headers, None)?;
-    let mut query = sq.q.unwrap_or_default().trim().to_string();
-    let mut meta = json!({});
-    if let Some(ref vid) = sq.video.as_ref().filter(|s| !s.trim().is_empty()) {
-        let vname = std::path::Path::new(vid)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(vid);
-        if query.is_empty() {
-            let (title, year, season, episode) = clean_video_title(vname);
-            query = title.clone();
-            meta = json!({
-                "video": vid,
-                "video_name": vname,
-                "derived_title": title,
-                "year": year,
-                "season": season,
-                "episode": episode,
-            });
-        } else {
-            meta = json!({"video": vid, "video_name": vname});
-        }
-    }
-    if query.is_empty() {
+    let typed = sq.q.unwrap_or_default();
+    let video = sq.video.unwrap_or_default();
+    let wanted = if typed.trim().is_empty() {
+        Wanted::from_video(video.trim())
+    } else {
+        Wanted::from_text(&typed)
+    };
+    if wanted.title.is_empty() {
         return Err(api_err(
             StatusCode::BAD_REQUEST,
             "Provide q= or video= so a title can be derived.",
         ));
     }
+    let meta = json!({"video": video, "derived_title": wanted.title});
     let svc = SubtitleService::new(&state.engine_manager.download_dir, 15.0);
     let mut res = svc
-        .search(&query, sq.limit.unwrap_or(20).clamp(1, 50))
+        .search(&wanted, sq.limit.unwrap_or(20).clamp(1, 50))
         .await
         .map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
     if let Some(obj) = res.as_object_mut() {
